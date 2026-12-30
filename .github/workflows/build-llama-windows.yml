@@ -1,0 +1,88 @@
+name: Build Windows llama-server (RDNA3 Tile-16 SoA)
+
+on:
+  workflow_dispatch:
+    inputs:
+      llama_tag:
+        description: "Official llama.cpp tag matching tools/llama_vk_soa_rdna3.patch"
+        required: false
+        default: "b13806"
+      vulkan_sdk_version:
+        description: "Official LunarG Vulkan SDK version"
+        required: false
+        default: "1.4.309.0"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-vulkan-soa:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout Muse Glimmer dist repo
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install official LunarG Vulkan SDK
+        shell: pwsh
+        env:
+          VULKAN_SDK_VERSION: ${{ inputs.vulkan_sdk_version || '1.4.309.0' }}
+        run: |
+          $url = "https://sdk.lunarg.com/sdk/download/$env:VULKAN_SDK_VERSION/windows/VulkanSDK-$env:VULKAN_SDK_VERSION-Installer.exe"
+          $exe = Join-Path $env:RUNNER_TEMP "VulkanSDK-Installer.exe"
+          Write-Host "Downloading official Vulkan SDK: $url"
+          Invoke-WebRequest -Uri $url -OutFile $exe
+          Start-Process -FilePath $exe -ArgumentList "--accept-licenses --default-answer --confirm-command install" -Wait
+          $sdkRoot = "C:\VulkanSDK\$env:VULKAN_SDK_VERSION"
+          "VULKAN_SDK=$sdkRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "$sdkRoot\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+
+      - name: Checkout official llama.cpp and apply RDNA3 SoA patch
+        shell: pwsh
+        env:
+          LLAMA_TAG: ${{ inputs.llama_tag || 'b13806' }}
+        run: |
+          git clone --depth 1 --branch $env:LLAMA_TAG https://github.com/ggml-org/llama.cpp.git llama-src
+          Push-Location llama-src
+          git apply --check ..\tools\llama_vk_soa_rdna3.patch
+          git apply ..\tools\llama_vk_soa_rdna3.patch
+          Pop-Location
+
+      - name: Configure and build llama-server.exe (Vulkan + Tile-16 SoA)
+        shell: pwsh
+        run: |
+          cmake -S llama-src -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DGGML_VULKAN=ON `
+            -DLLAMA_CURL=OFF `
+            -DLLAMA_BUILD_TESTS=OFF `
+            -DLLAMA_BUILD_EXAMPLES=OFF `
+            -DLLAMA_BUILD_SERVER=ON `
+            -DBUILD_SHARED_LIBS=ON
+          cmake --build build --target llama-server --config Release -j $env:NUMBER_OF_PROCESSORS
+
+      - name: Package Release zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-pkg | Out-Null
+          Copy-Item build\bin\llama-server.exe dist-pkg\
+          Copy-Item build\bin\*.dll dist-pkg\
+          Compress-Archive -Path dist-pkg\* -DestinationPath muse-glimmer-llama-vk-soa-win-x64.zip -Force
+          Get-FileHash muse-glimmer-llama-vk-soa-win-x64.zip -Algorithm SHA256 | Format-List
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: muse-glimmer-llama-vk-soa-win-x64
+          path: muse-glimmer-llama-vk-soa-win-x64.zip
+
+      - name: Attach to GitHub Release on tag push
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: muse-glimmer-llama-vk-soa-win-x64.zip

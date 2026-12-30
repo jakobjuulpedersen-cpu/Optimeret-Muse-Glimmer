@@ -1,0 +1,5 @@
+# Muse Glimmer 1.5 app runtime + surgical GGUF re-quantizer dependencies (official PyPI)
+# Note: Web backend itself is pure Python stdlib; psutil gives Windows RAM telemetry,
+# and numpy is required by tools/requant_embd.py during one-time setup.
+psutil>=5.9
+numpy>=1.26

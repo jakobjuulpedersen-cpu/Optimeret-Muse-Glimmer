@@ -1,0 +1,43 @@
+# Muse Glimmer 1.5 — Hardened Windows Sandbox Airlock
+# Official base image from Docker Hub; all Python packages from PyPI.
+FROM python:3.12-slim
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    OPENBLAS_NUM_THREADS=1 \
+    OMP_NUM_THREADS=1 \
+    MKL_NUM_THREADS=1 \
+    NUMEXPR_NUM_THREADS=1 \
+    MPLBACKEND=Agg \
+    MPLCONFIGDIR=/tmp/mplconfig
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        g++ \
+        libc6-dev \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN pip install --no-cache-dir \
+        numpy \
+        scipy \
+        h5py \
+        pandas \
+        openpyxl \
+        pypdf \
+        pdfplumber \
+        python-docx \
+        python-pptx \
+        matplotlib \
+        pillow \
+        pyyaml \
+        tabulate
+
+# Non-root user matching --user 1000:1000 in app/sandbox.py
+RUN groupadd -g 1000 sandbox && useradd -u 1000 -g 1000 -m -d /workspace -s /bin/bash sandbox \
+    && mkdir -p /workspace /tmp/mplconfig \
+    && chown -R 1000:1000 /workspace /tmp/mplconfig
+
+USER 1000:1000
+WORKDIR /workspace
+CMD ["bash"]

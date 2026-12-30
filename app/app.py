@@ -1,0 +1,1808 @@
+#!/usr/bin/env python3
+"""Lightweight local web backend for Muse Glimmer 1.5 (Fase 6: compact fix, turn-state, airlock)."""
+from __future__ import annotations
+
+import argparse
+import csv
+import http.client
+import http.cookies
+import io
+import json
+import mimetypes
+import os
+import pathlib
+import re
+import secrets
+import signal
+import sys
+import threading
+import time
+import urllib.parse
+import uuid
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Callable
+
+APP_DIR = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(APP_DIR))
+
+import compactor as _cp  # noqa: E402
+import db as _db  # noqa: E402
+import sandbox as _sb  # noqa: E402
+import server_mgr as _sm  # noqa: E402
+import tools_engine as _te  # noqa: E402
+
+STATIC_DIR = APP_DIR / "static"
+MAX_TOOL_ROUNDS = 16
+MAX_MID_STREAM_COMPACTIONS = 2
+HEARTBEAT_INTERVAL_S = 1.5
+CSV_PREVIEW_MAX_ROWS = 80
+CONTINUATION_PROMPT = (
+    "Fortsæt direkte derfra, hvor dit arbejde blev pauset pga. kontekstgrænsen "
+    "(brug delkonklusionerne og det delvise svar i resuméet ovenfor). "
+    "Gentag ikke hele tænkningen fra bunden — afslut svaret rent og sammenhængende."
+)
+_IMAGE_MIME_MAP = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".bmp": "image/bmp",
+    ".svg": "image/svg+xml",
+}
+
+
+class AppState:
+    def __init__(self, *, web_port: int, llama_port: int, token: str, default_workdir: str) -> None:
+        self.web_port = web_port
+        self.llama_port = llama_port
+        self.token = token
+        self.db = _db.ChatDB(_sm.DATA_DIR / "chats.db")
+        self.sandboxes = _sb.SandboxManager()
+        self.default_workdir = default_workdir or str(pathlib.Path.home())
+
+        self.auto_run_sandbox = True
+        self.auto_approve_net_cmd = False
+        self.auto_approve_host_ro = False
+
+        self.settings_lock = threading.Lock()
+        self.profile_lock = threading.Lock()
+
+        self.turns_lock = threading.Lock()
+        self.active_turns: dict[str, dict[str, Any]] = {}
+
+        self.approvals_lock = threading.Lock()
+        self.approvals: dict[str, dict[str, Any]] = {}
+
+        self._tools_tok_cache: dict[str, int] = {}
+        self._stop_bg = threading.Event()
+
+        # Run initial TTL sweep for expired non-session sandboxes
+        self.sweep_expired_sandboxes()
+        self._ttl_thread = threading.Thread(target=self._ttl_sweeper_loop, daemon=True)
+        self._ttl_thread.start()
+
+    def _ttl_sweeper_loop(self) -> None:
+        while not self._stop_bg.wait(timeout=1800):
+            try:
+                self.sweep_expired_sandboxes()
+            except Exception:
+                pass
+
+    def sweep_expired_sandboxes(self) -> list[str]:
+        cfg = _sm.read_config()
+        ttl_key = cfg.get("sandbox_ttl", _sm.DEFAULT_SANDBOX_TTL)
+        ttl_s = _sm.SANDBOX_TTL_OPTIONS.get(ttl_key, 7 * 86400)
+        if ttl_s <= 0:
+            return []
+        return self.sandboxes.cleanup_expired(ttl_s, session_end=False, db=self.db)
+
+    def get_physical_ctx(self) -> int:
+        return int(_sm.read_state().get("ctx", _sm.read_config()["ctx"]))
+
+    def get_tools_overhead_tokens(self, mode: str) -> int:
+        schemas = _te.get_tool_schemas(mode)
+        if not schemas:
+            return 0
+        if mode in self._tools_tok_cache:
+            return self._tools_tok_cache[mode]
+        raw = json.dumps(schemas, ensure_ascii=False)
+        cnt, exact = _cp.count_text_tokens(raw, self.llama_port)
+        if exact:
+            self._tools_tok_cache[mode] = cnt
+        return cnt
+
+    def sandbox_info_payload(self, chat_id: str) -> dict[str, Any]:
+        sb = self.sandboxes.get(chat_id)
+        cat = sb.list_categorized()
+        meta = sb.get_meta()
+        cfg = _sm.read_config()
+        ttl_key = cfg.get("sandbox_ttl", _sm.DEFAULT_SANDBOX_TTL)
+        ttl_s = _sm.SANDBOX_TTL_OPTIONS.get(ttl_key, 7 * 86400)
+        last_acc = float(meta.get("last_accessed", time.time()))
+        expires_at = (last_acc + ttl_s) if ttl_s > 0 else None
+        chat = self.db.get_chat(chat_id, include_messages=False)
+        expired_note = (chat.get("sandbox_expired_note") or "") if chat else ""
+        return {
+            **cat,
+            "ttl_key": ttl_key,
+            "ttl_seconds": ttl_s,
+            "last_accessed": last_acc,
+            "expires_at": expires_at,
+            "expired_note": expired_note,
+            "engine": sb.engine,
+            "mem_cap": self.sandboxes.mem_cap_label(),
+        }
+
+    def chat_context_usage(self, chat: dict[str, Any], *, use_server: bool = True) -> dict[str, Any]:
+        mode = chat["mode"]
+        uploads = self.sandboxes.get(chat["id"]).list_categorized()["uploads"] if mode == "sandbox" else None
+        sys_p = _te.system_prompt_for_mode(
+            mode, chat.get("workdir") or "", self.sandboxes.allow_network, uploads=uploads, sandbox_engine=self.sandboxes.engine
+        )
+        tools_tok = self.get_tools_overhead_tokens(mode) if mode in ("sandbox", "host") else 0
+        usage = _cp.estimate_context_usage(
+            self.db, self.llama_port, chat, sys_p, tools_overhead_tokens=tools_tok, use_server=use_server
+        )
+        phys = self.get_physical_ctx()
+        active_max = min(int(chat.get("max_context_tokens") or phys), phys)
+        usage["max_context_tokens"] = active_max
+        usage["physical_ctx"] = phys
+        usage["auto_compact_enabled"] = bool(chat.get("auto_compact_enabled", 1))
+        usage["auto_compact_threshold"] = float(chat.get("auto_compact_threshold", 0.80))
+        usage["mid_stream_compact_enabled"] = bool(chat.get("mid_stream_compact_enabled", 1))
+        usage["keep_recent_turns"] = int(chat.get("keep_recent_turns", 2))
+        usage["pct"] = round(min(100.0, (usage["total_tokens"] / max(active_max, 1)) * 100.0), 1)
+        return usage
+
+    def cancel_active_stream(self, chat_id: str | None = None, turn_id: str | None = None) -> bool:
+        hit = False
+        with self.turns_lock:
+            targets = [self.active_turns[chat_id]] if (chat_id and chat_id in self.active_turns) else ([] if chat_id else list(self.active_turns.values()))
+            for turn in targets:
+                if turn_id and turn["turn_id"] != turn_id:
+                    continue
+                turn["cancel"].set()
+                conn = turn.get("conn")
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                hit = True
+        with self.approvals_lock:
+            for item in self.approvals.values():
+                if not chat_id or item.get("chat_id") == chat_id:
+                    item["decision"] = "deny"
+                    item["event"].set()
+        if chat_id:
+            try:
+                self.sandboxes.get(chat_id).kill_active()
+            except Exception:
+                pass
+        else:
+            self.sandboxes.kill_all_active()
+        return hit
+
+    def active_turn_snapshot(self, chat_id: str) -> dict[str, Any] | None:
+        with self.turns_lock:
+            t = self.active_turns.get(chat_id)
+            if not t:
+                return None
+            now = time.monotonic()
+            return {
+                "turn_id": t["turn_id"],
+                "phase": t["phase"],
+                "detail": t["detail"],
+                "phase_elapsed_s": round(max(0.0, now - t["phase_started"]), 1),
+                "total_elapsed_s": round(max(0.0, now - t["turn_started"]), 1),
+            }
+
+    def register_approval(self, chat_id: str, tool_name: str, env: str, preview: str, args: dict[str, Any]) -> tuple[str, threading.Event]:
+        aid = uuid.uuid4().hex[:12]
+        ev = threading.Event()
+        with self.approvals_lock:
+            self.approvals[aid] = {
+                "id": aid,
+                "chat_id": chat_id,
+                "tool": tool_name,
+                "env": env,
+                "preview": preview,
+                "args": args,
+                "decision": None,
+                "event": ev,
+            }
+        return aid, ev
+
+    def resolve_approval(self, aid: str, decision: str) -> bool:
+        if decision not in ("approve", "deny"):
+            return False
+        with self.approvals_lock:
+            item = self.approvals.get(aid)
+            if not item:
+                return False
+            item["decision"] = decision
+            item["event"].set()
+            return True
+
+    def pop_approval_decision(self, aid: str) -> str:
+        with self.approvals_lock:
+            item = self.approvals.pop(aid, None)
+            if not item or item.get("decision") != "approve":
+                return "deny"
+            return "approve"
+
+    def shutdown(self) -> None:
+        self._stop_bg.set()
+        self.cancel_active_stream()
+        self.db.close()
+
+
+def _parse_inline_thinking_chunk(raw: str, state: dict[str, Any]) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    buf = state["buf"] + raw
+    state["buf"] = ""
+    start_tag = "[Start thinking]"
+    end_tag = "[End thinking]"
+    while buf:
+        if not state["in_think"]:
+            idx = buf.find(start_tag)
+            if idx != -1:
+                if idx > 0:
+                    out.append(("content", buf[:idx]))
+                state["in_think"] = True
+                buf = buf[idx + len(start_tag) :]
+            else:
+                keep = 0
+                for k in range(min(len(buf), len(start_tag) - 1), 0, -1):
+                    if start_tag.startswith(buf[-k:]):
+                        keep = k
+                        break
+                if keep:
+                    if len(buf) > keep:
+                        out.append(("content", buf[:-keep]))
+                    state["buf"] = buf[-keep:]
+                    break
+                out.append(("content", buf))
+                break
+        else:
+            idx = buf.find(end_tag)
+            if idx != -1:
+                if idx > 0:
+                    out.append(("thinking", buf[:idx]))
+                state["in_think"] = False
+                buf = buf[idx + len(end_tag) :]
+            else:
+                keep = 0
+                for k in range(min(len(buf), len(end_tag) - 1), 0, -1):
+                    if end_tag.startswith(buf[-k:]):
+                        keep = k
+                        break
+                if keep:
+                    if len(buf) > keep:
+                        out.append(("thinking", buf[:-keep]))
+                    state["buf"] = buf[-keep:]
+                    break
+                out.append(("thinking", buf))
+                break
+    return out
+
+
+def _messages_for_openai(
+    chat: dict[str, Any], allow_network: bool, uploads: list[dict[str, Any]] | None = None, sandbox_engine: str = "bubblewrap"
+) -> list[dict[str, Any]]:
+    mode = chat["mode"]
+    workdir = chat.get("workdir") or ""
+    out: list[dict[str, Any]] = [
+        {"role": "system", "content": _te.system_prompt_for_mode(mode, workdir, allow_network, uploads=uploads, sandbox_engine=sandbox_engine)}
+    ]
+    comps = chat.get("compactions") or []
+    latest_comp = comps[-1] if comps else None
+    cut_id = int(latest_comp["compacted_up_to_message_id"]) if latest_comp else 0
+    if latest_comp and (latest_comp.get("summary_text") or "").strip():
+        out.append({"role": "system", "content": _cp.format_compaction_message(latest_comp["summary_text"])})
+
+    for m in chat.get("messages", []):
+        if int(m.get("id") or 0) <= cut_id:
+            continue
+        role = m["role"]
+        if role == "user":
+            out.append({"role": "user", "content": m["content"]})
+        elif role == "assistant":
+            # Fase 6 Del 1: NEVER send historical reasoning_content back to llama-server!
+            # It stays persisted in SQLite for UI display only.
+            entry: dict[str, Any] = {"role": "assistant", "content": m["content"] or ""}
+            if m.get("tool_calls"):
+                safe_tcs = []
+                for tc in m["tool_calls"]:
+                    fn = dict(tc.get("function") or {})
+                    raw_a = fn.get("arguments")
+                    if isinstance(raw_a, str):
+                        try:
+                            json.loads(raw_a)
+                        except json.JSONDecodeError:
+                            fn["arguments"] = json.dumps({"_truncated_invalid_json": True})
+                    elif raw_a is None:
+                        fn["arguments"] = "{}"
+                    safe_tcs.append({**tc, "function": fn})
+                entry["tool_calls"] = safe_tcs
+            out.append(entry)
+        elif role == "tool" and mode != "chat":
+            out.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": m.get("tool_call_id") or "call_unknown",
+                    "name": m.get("tool_name") or "tool",
+                    "content": m["content"],
+                }
+            )
+    return out
+
+
+def _parse_multipart_files(content_type: str, body: bytes) -> list[tuple[str, bytes]]:
+    m = re.search(r'boundary=(?:"([^"]+)"|([^;\s]+))', content_type, re.I)
+    if not m:
+        raise ValueError("Missing multipart boundary")
+    boundary = (m.group(1) or m.group(2)).encode("latin-1")
+    parts = body.split(b"--" + boundary)
+    files: list[tuple[str, bytes]] = []
+    for part in parts[1:]:
+        if part.startswith(b"--"):
+            break
+        if part.startswith(b"\r\n"):
+            part = part[2:]
+        elif part.startswith(b"\n"):
+            part = part[1:]
+        sep = b"\r\n\r\n"
+        idx = part.find(sep)
+        if idx == -1:
+            sep = b"\n\n"
+            idx = part.find(sep)
+            if idx == -1:
+                continue
+        hdr_raw = part[:idx].decode("utf-8", errors="replace")
+        payload = part[idx + len(sep) :]
+        if payload.endswith(b"\r\n"):
+            payload = payload[:-2]
+        elif payload.endswith(b"\n"):
+            payload = payload[:-1]
+        fn_star = re.search(r"filename\*=UTF-8''([^;\r\n]+)", hdr_raw, re.I)
+        fn_std = re.search(r'filename="([^"]*)"|filename=([^;\r\n]+)', hdr_raw, re.I)
+        if fn_star:
+            fname = urllib.parse.unquote(fn_star.group(1).strip())
+        elif fn_std:
+            fname = (fn_std.group(1) if fn_std.group(1) is not None else fn_std.group(2)).strip()
+        else:
+            continue
+        files.append((fname, payload))
+    return files
+
+
+def _snapshot_outputs(sb: _sb.ChatSandbox) -> dict[str, tuple[int, float]]:
+    snap: dict[str, tuple[int, float]] = {}
+    if not sb.outputs_dir.exists():
+        return snap
+    for fp in sb.outputs_dir.rglob("*"):
+        if fp.is_symlink() or not fp.is_file():
+            continue
+        try:
+            st = fp.lstat()
+            rel = fp.relative_to(sb.workspace_dir).as_posix()
+            snap[rel] = (st.st_size, st.st_mtime)
+        except OSError:
+            pass
+    return snap
+
+
+def _diff_outputs(sb: _sb.ChatSandbox, before: dict[str, tuple[int, float]]) -> list[dict[str, Any]]:
+    after = _snapshot_outputs(sb)
+    ws_real = pathlib.Path(os.path.realpath(sb.workspace_dir))
+    changed: list[dict[str, Any]] = []
+    for rel, sig in sorted(after.items()):
+        if before.get(rel) != sig:
+            fp = ws_real / rel
+            if fp.is_file() and not fp.is_symlink():
+                info = _sb._file_info(fp, ws_real)
+                info["sandbox_path"] = f"/workspace/{rel}"
+                changed.append(info)
+    return changed
+
+
+def _parse_csv_preview(text: str, ext: str) -> tuple[list[list[str]], bool]:
+    delim = "\t" if ext == ".tsv" else ","
+    try:
+        reader = csv.reader(io.StringIO(text), delimiter=delim)
+        rows: list[list[str]] = []
+        truncated = False
+        for i, row in enumerate(reader):
+            if i >= CSV_PREVIEW_MAX_ROWS:
+                truncated = True
+                break
+            rows.append(row[:40])
+        return rows, truncated
+    except Exception:
+        return [], False
+
+
+def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            msg = fmt % args
+            if "token=" in msg:
+                msg = msg.split("token=")[0] + "token=REDACTED"
+            sys.stderr.write(f"[web] {self.address_string()} {msg}\n")
+
+        def _extract_token(self, parsed: urllib.parse.SplitResult) -> str:
+            hdr = self.headers.get("X-Muse-Token", "")
+            if hdr:
+                return hdr.strip()
+            auth = self.headers.get("Authorization", "")
+            if auth.lower().startswith("bearer "):
+                return auth[7:].strip()
+            cookie_hdr = self.headers.get("Cookie", "")
+            if cookie_hdr:
+                jar = http.cookies.SimpleCookie()
+                try:
+                    jar.load(cookie_hdr)
+                    if "muse_token" in jar:
+                        return jar["muse_token"].value
+                except Exception:
+                    pass
+            qs = urllib.parse.parse_qs(parsed.query)
+            if "token" in qs and qs["token"]:
+                return qs["token"][0]
+            return ""
+
+        def _origin_ok(self) -> bool:
+            origin = self.headers.get("Origin")
+            if not origin:
+                return True
+            return origin in {f"http://127.0.0.1:{app.web_port}", f"http://localhost:{app.web_port}"}
+
+        def _check_auth(self, parsed: urllib.parse.SplitResult) -> bool:
+            if not self._origin_ok():
+                self._send_json(403, {"error": "Forbidden origin"})
+                return False
+            tok = self._extract_token(parsed)
+            if not tok or not secrets.compare_digest(tok, app.token):
+                self._send_json(401, {"error": "Unauthorized"})
+                return False
+            return True
+
+        def _send_json(self, code: int, payload: Any, extra_headers: dict[str, str] | None = None) -> None:
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Connection", "close")
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _send_bytes(
+            self, code: int, data: bytes, content_type: str, extra_headers: dict[str, str] | None = None
+        ) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Connection", "close")
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _read_json(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            if length <= 0 or length > 8 * 1024 * 1024:
+                return {}
+            return json.loads(self.rfile.read(length).decode("utf-8"))
+
+        def _sse_headers(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+        def _sse_send_raw(self, lock: threading.Lock, event: str, data: Any) -> bool:
+            payload = f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode("utf-8")
+            with lock:
+                try:
+                    self.wfile.write(payload)
+                    self.wfile.flush()
+                    return True
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return False
+
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlsplit(self.path)
+            path = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
+
+            if path == "/" or path == "/index.html":
+                if "token" in qs and qs["token"]:
+                    if not secrets.compare_digest(qs["token"][0], app.token):
+                        self._send_json(401, {"error": "Invalid session token"})
+                        return
+                    self.send_response(302)
+                    self.send_header("Set-Cookie", f"muse_token={app.token}; HttpOnly; SameSite=Strict; Path=/")
+                    self.send_header("Location", "/")
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    return
+                idx = STATIC_DIR / "index.html"
+                self._send_bytes(
+                    200,
+                    idx.read_bytes(),
+                    "text/html; charset=utf-8",
+                    {
+                        "Cache-Control": "no-store",
+                        "Content-Security-Policy": (
+                            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                            "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"
+                        ),
+                    },
+                )
+                return
+
+            if path.startswith("/static/"):
+                rel = path[len("/static/") :]
+                fp = pathlib.Path(os.path.realpath(STATIC_DIR / rel))
+                if not fp.is_relative_to(pathlib.Path(os.path.realpath(STATIC_DIR))) or not fp.is_file():
+                    self._send_json(404, {"error": "Not found"})
+                    return
+                ctype = mimetypes.guess_type(str(fp))[0] or "application/octet-stream"
+                if ctype.startswith("text/") or ctype == "application/javascript":
+                    ctype += "; charset=utf-8"
+                self._send_bytes(200, fp.read_bytes(), ctype, {"Cache-Control": "no-cache"})
+                return
+
+            if not path.startswith("/api/"):
+                self._send_json(404, {"error": "Not found"})
+                return
+            if not self._check_auth(parsed):
+                return
+
+            if path == "/api/status":
+                st = _sm.read_state()
+                cfg = _sm.read_config()
+                rt = _sm.read_runtime()
+                tel = _sm.get_telemetry()
+                self._send_json(
+                    200,
+                    {
+                        "server_running": _sm.llama_health(app.llama_port, timeout_s=0.6),
+                        "profile": st.get("profile", cfg["profile"]),
+                        "dm": st.get("dm", 11),
+                        "ctx": st.get("ctx", cfg["ctx"]),
+                        "saved_config": cfg,
+                        "runtime_backend": rt.get("backend", "vulkan"),
+                        "is_custom_rdna3_soa": bool(rt.get("is_custom_rdna3_soa")),
+                        "safe_ctx_options": _sm.SAFE_CTX_OPTIONS,
+                        "ctx_ram_est_mib": _sm.CTX_RAM_EST_MIB,
+                        "ctx_free_est_mib": _sm.CTX_FREE_EST_MIB,
+                        "llama_port": app.llama_port,
+                        "llama_pid": _sm.read_pid(_sm.SERVER_PID_FILE),
+                        "profiles": _sm.PROFILES,
+                        "sandbox_engine": app.sandboxes.engine,
+                        "sandbox_mem_cap": app.sandboxes.mem_cap_label(),
+                        "sandbox_ttl": cfg["sandbox_ttl"],
+                        "sandbox_ttl_options": list(_sm.SANDBOX_TTL_OPTIONS.keys()),
+                        "sandbox_allow_network": app.sandboxes.allow_network,
+                        "sandbox_auto_run": app.auto_run_sandbox,
+                        "sandbox_auto_approve_net_cmd": app.auto_approve_net_cmd,
+                        "host_auto_approve_ro": app.auto_approve_host_ro,
+                        "default_workdir": app.default_workdir,
+                        "theme": app.db.get_setting("theme", "dark"),
+                        "telemetry": tel,
+                    },
+                )
+                return
+
+            if path == "/api/chats":
+                q = qs.get("q", [""])[0]
+                arch = qs.get("archived", ["0"])[0] == "1"
+                self._send_json(200, {"chats": app.db.list_chats(query=q, archived=arch)})
+                return
+
+            # Airlock GET routes: /api/chats/{id}/sandbox/...
+            m_sb = re.match(r"^/api/chats/([^/]+)/sandbox/(files|file|download-zip)$", path)
+            if m_sb:
+                cid, action = m_sb.group(1), m_sb.group(2)
+                if not app.db.get_chat(cid, include_messages=False):
+                    self._send_json(404, {"error": "Chat not found"})
+                    return
+                try:
+                    sb = app.sandboxes.get(cid)
+                    if action == "files":
+                        self._send_json(200, app.sandbox_info_payload(cid))
+                        return
+                    if action == "file":
+                        rel = qs.get("path", [""])[0]
+                        dl = qs.get("download", ["0"])[0] == "1"
+                        raw_mode = qs.get("raw", ["0"])[0] == "1"
+                        if dl:
+                            data, fname, _ctype = sb.read_binary_confined(rel)
+                            self._send_bytes(
+                                200, data, "application/octet-stream",
+                                {"Content-Disposition": f'attachment; filename="{fname}"', "Cache-Control": "no-store"},
+                            )
+                            return
+                        if raw_mode:
+                            data, fname, _ctype = sb.read_binary_confined(rel)
+                            ext = pathlib.Path(fname).suffix.lower()
+                            mime = _IMAGE_MIME_MAP.get(ext, "application/octet-stream")
+                            hdrs = {"Cache-Control": "no-store"}
+                            if ext == ".svg":
+                                hdrs["Content-Security-Policy"] = "default-src 'none'; sandbox"
+                            self._send_bytes(200, data, mime, hdrs)
+                            return
+                        info = sb.read_file(rel, max_bytes=256 * 1024)
+                        if info.get("is_csv") and not info.get("binary"):
+                            rows, trunc = _parse_csv_preview(info.get("content") or "", info.get("ext") or ".csv")
+                            info["csv_rows"] = rows
+                            info["csv_truncated"] = trunc
+                        self._send_json(200, info)
+                        return
+                    if action == "download-zip":
+                        scope = qs.get("scope", ["all"])[0]
+                        if scope not in ("outputs", "all"):
+                            scope = "all"
+                        data, fname = sb.build_zip_bytes(scope=scope)
+                        self._send_bytes(
+                            200, data, "application/zip",
+                            {"Content-Disposition": f'attachment; filename="{fname}"', "Cache-Control": "no-store"},
+                        )
+                        return
+                except FileNotFoundError as e:
+                    self._send_json(404, {"error": str(e)})
+                    return
+                except ValueError as e:
+                    self._send_json(400, {"error": str(e)})
+                    return
+                except Exception as e:
+                    self._send_json(500, {"error": str(e)})
+                    return
+
+            if path.startswith("/api/chats/"):
+                cid = path[len("/api/chats/") :].strip("/")
+                if "/" in cid:
+                    self._send_json(404, {"error": "Unknown endpoint"})
+                    return
+                chat = app.db.get_chat(cid, include_messages=True)
+                if not chat:
+                    self._send_json(404, {"error": "Chat not found"})
+                    return
+                chat["context_usage"] = app.chat_context_usage(chat, use_server=True)
+                chat["sandbox"] = app.sandbox_info_payload(cid)
+                chat["active_turn"] = app.active_turn_snapshot(cid)
+                self._send_json(200, chat)
+                return
+
+            self._send_json(404, {"error": "Unknown endpoint"})
+
+        def do_POST(self) -> None:
+            parsed = urllib.parse.urlsplit(self.path)
+            path = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
+            if not self._check_auth(parsed):
+                return
+
+            # Binary/multipart upload MUST run before _read_json()
+            m_up = re.match(r"^/api/chats/([^/]+)/sandbox/upload$", path)
+            if m_up:
+                self._handle_sandbox_upload(m_up.group(1), qs)
+                return
+
+            try:
+                body = self._read_json()
+            except Exception:
+                self._send_json(400, {"error": "Invalid JSON body"})
+                return
+
+            if path == "/api/chats":
+                mode = body.get("mode", "sandbox")
+                if mode not in ("chat", "sandbox", "host"):
+                    mode = "sandbox"
+                eff = body.get("reasoning_effort", "low")
+                if eff not in ("low", "medium", "high", "xhigh"):
+                    eff = "low"
+                phys = app.get_physical_ctx()
+                max_ctx = min(int(body.get("max_context_tokens") or phys), phys)
+                chat = app.db.create_chat(
+                    title=str(body.get("title") or "Ny chat")[:120],
+                    mode=mode,
+                    workdir=str(body.get("workdir") or app.default_workdir),
+                    reasoning_effort=eff,
+                    max_context_tokens=max_ctx,
+                )
+                chat["sandbox"] = app.sandbox_info_payload(chat["id"])
+                self._send_json(201, chat)
+                return
+
+            # POST /api/chats/{id}/sandbox/reset
+            m_rst = re.match(r"^/api/chats/([^/]+)/sandbox/reset$", path)
+            if m_rst:
+                cid = m_rst.group(1)
+                if not app.db.get_chat(cid, include_messages=False):
+                    self._send_json(404, {"error": "Chat not found"})
+                    return
+                app.cancel_active_stream(chat_id=cid)
+                app.sandboxes.get(cid).reset()
+                app.db.set_sandbox_expired_note(cid, "")
+                self._send_json(200, {"ok": True, "sandbox": app.sandbox_info_payload(cid)})
+                return
+
+            # POST /api/chats/{id}/compact
+            if path.startswith("/api/chats/") and path.endswith("/compact"):
+                cid = path[len("/api/chats/") : -len("/compact")].strip("/")
+                self._handle_manual_compact(cid, body)
+                return
+
+            if path == "/api/chat/stop":
+                cid = str(body.get("chat_id") or "").strip() or None
+                tid = str(body.get("turn_id") or "").strip() or None
+                hit = app.cancel_active_stream(chat_id=cid, turn_id=tid)
+                self._send_json(200, {"ok": True, "cancelled": hit})
+                return
+
+            if path.startswith("/api/approvals/"):
+                aid = path[len("/api/approvals/") :]
+                ok = app.resolve_approval(aid, str(body.get("decision", "")))
+                self._send_json(200 if ok else 404, {"ok": ok})
+                return
+
+            if path == "/api/sandbox/ttl":
+                ttl_key = str(body.get("ttl") or "").strip()
+                try:
+                    cfg = _sm.set_sandbox_ttl(ttl_key)
+                    cleared = app.sweep_expired_sandboxes() if ttl_key != "session" else []
+                    self._send_json(200, {"ok": True, "sandbox_ttl": cfg["sandbox_ttl"], "cleared": cleared})
+                except ValueError as e:
+                    self._send_json(400, {"error": str(e)})
+                return
+
+            if path == "/api/sandbox/settings":
+                with app.settings_lock:
+                    if "allow_network" in body:
+                        app.sandboxes.allow_network = bool(body["allow_network"])
+                    if "auto_run" in body:
+                        app.auto_run_sandbox = bool(body["auto_run"])
+                    if "auto_approve_net_cmd" in body:
+                        app.auto_approve_net_cmd = bool(body["auto_approve_net_cmd"])
+                    if "auto_approve_host_ro" in body:
+                        app.auto_approve_host_ro = bool(body["auto_approve_host_ro"])
+                    if "theme" in body and body["theme"] in ("dark", "light"):
+                        app.db.set_setting("theme", body["theme"])
+                self._send_json(
+                    200,
+                    {
+                        "sandbox_allow_network": app.sandboxes.allow_network,
+                        "sandbox_auto_run": app.auto_run_sandbox,
+                        "sandbox_auto_approve_net_cmd": app.auto_approve_net_cmd,
+                        "host_auto_approve_ro": app.auto_approve_host_ro,
+                        "theme": app.db.get_setting("theme", "dark"),
+                    },
+                )
+                return
+
+            if path == "/api/server/profile":
+                st_cur = _sm.read_state()
+                profile = str(body.get("profile") or st_cur.get("profile") or "code")
+                if profile not in _sm.PROFILES:
+                    self._send_json(400, {"error": f"Invalid profile: {profile}"})
+                    return
+                cur_ctx = int(st_cur.get("ctx", _sm.read_config()["ctx"]))
+                allowed = _sm.SAFE_CTX_OPTIONS[profile]
+                new_ctx = int(body.get("ctx") or (cur_ctx if cur_ctx in allowed else allowed[-1]))
+                if new_ctx not in allowed:
+                    self._send_json(400, {"error": f"Ugyldig kontekststørrelse ctx={new_ctx} for '{profile}'. Tilladte snap-værdier: {allowed}"})
+                    return
+                if not app.profile_lock.acquire(blocking=False):
+                    self._send_json(409, {"error": "Server restart already in progress"})
+                    return
+                try:
+                    app.cancel_active_stream()
+                    st = _sm.start_llama_server(profile, app.llama_port, new_ctx, persist_config=True)
+                    app._tools_tok_cache.clear()
+                    active_cid = str(body.get("active_chat_id") or "").strip()
+                    updated_chat = None
+                    if active_cid:
+                        updated_chat = app.db.update_chat(active_cid, {"max_context_tokens": new_ctx})
+                    self._send_json(200, {"ok": True, "state": st, "config": _sm.read_config(), "chat": updated_chat})
+                except Exception as e:
+                    self._send_json(500, {"error": str(e)})
+                finally:
+                    app.profile_lock.release()
+                return
+
+            if path == "/api/chat/stream":
+                self._handle_chat_stream(body)
+                return
+
+            self._send_json(404, {"error": "Unknown endpoint"})
+
+        def do_PATCH(self) -> None:
+            parsed = urllib.parse.urlsplit(self.path)
+            if not self._check_auth(parsed):
+                return
+            path = parsed.path
+
+            if path.startswith("/api/compactions/"):
+                try:
+                    comp_id = int(path[len("/api/compactions/") :].strip("/"))
+                    body = self._read_json()
+                    text = str(body.get("summary_text", "")).strip()
+                    if not text:
+                        self._send_json(400, {"error": "summary_text cannot be empty"})
+                        return
+                    existing = app.db.get_compaction(comp_id)
+                    if not existing:
+                        self._send_json(404, {"error": "Compaction not found"})
+                        return
+                    chat = app.db.get_chat(existing["chat_id"], include_messages=True)
+                    tok_after = None
+                    if chat:
+                        mode = chat["mode"]
+                        uploads = app.sandboxes.get(chat["id"]).list_categorized()["uploads"] if mode == "sandbox" else None
+                        sys_p = _te.system_prompt_for_mode(mode, chat.get("workdir") or "", app.sandboxes.allow_network, uploads=uploads, sandbox_engine=app.sandboxes.engine)
+                        tools_tok = app.get_tools_overhead_tokens(mode) if mode in ("sandbox", "host") else 0
+                        st_tok, _ = _cp.count_text_tokens(_cp.format_compaction_message(text), app.llama_port)
+                        sys_tok, _ = _cp.count_text_tokens(sys_p, app.llama_port)
+                        cut_id = int(existing["compacted_up_to_message_id"])
+                        kept_tok = sum(
+                            _cp.get_message_tokens(app.db, app.llama_port, m, use_server=True)[0]
+                            for m in chat.get("messages", [])
+                            if int(m["id"]) > cut_id
+                        )
+                        tok_after = sys_tok + st_tok + 8 + kept_tok + tools_tok
+                    updated = app.db.update_compaction(comp_id, text, tokens_after=tok_after)
+                    self._send_json(200, {"compaction": updated})
+                except Exception as e:
+                    self._send_json(400, {"error": str(e)})
+                return
+
+            if path.startswith("/api/chats/") and path.endswith("/context"):
+                cid = path[len("/api/chats/") : -len("/context")].strip("/")
+                try:
+                    body = self._read_json()
+                    phys = app.get_physical_ctx()
+                    profile = str(_sm.read_state().get("profile") or _sm.DEFAULT_PROFILE)
+                    allowed_ctx = [c for c in _sm.SAFE_CTX_OPTIONS.get(profile, [4096, 8192, 16384]) if c <= phys]
+                    fields: dict[str, Any] = {}
+                    if "max_context_tokens" in body:
+                        req_max = int(body["max_context_tokens"])
+                        if req_max not in allowed_ctx:
+                            self._send_json(400, {"error": f"Ugyldig snap-værdi max_context_tokens={req_max}. Tilladte: {allowed_ctx}"})
+                            return
+                        fields["max_context_tokens"] = req_max
+                    if "auto_compact_enabled" in body:
+                        fields["auto_compact_enabled"] = bool(body["auto_compact_enabled"])
+                    if "mid_stream_compact_enabled" in body:
+                        fields["mid_stream_compact_enabled"] = bool(body["mid_stream_compact_enabled"])
+                    if "auto_compact_threshold" in body:
+                        fields["auto_compact_threshold"] = float(body["auto_compact_threshold"])
+                    if "keep_recent_turns" in body:
+                        fields["keep_recent_turns"] = int(body["keep_recent_turns"])
+                    updated = app.db.update_chat(cid, fields)
+                    if not updated:
+                        self._send_json(404, {"error": "Chat not found"})
+                        return
+                    full = app.db.get_chat(cid, include_messages=True)
+                    assert full is not None
+                    self._send_json(200, {"chat": updated, "context_usage": app.chat_context_usage(full, use_server=True)})
+                except Exception as e:
+                    self._send_json(400, {"error": str(e)})
+                return
+
+            if not path.startswith("/api/chats/"):
+                self._send_json(404, {"error": "Unknown endpoint"})
+                return
+            cid = path[len("/api/chats/") :].strip("/")
+            try:
+                body = self._read_json()
+                updated = app.db.update_chat(cid, body)
+            except ValueError as e:
+                self._send_json(400, {"error": str(e)})
+                return
+            if not updated:
+                self._send_json(404, {"error": "Chat not found"})
+                return
+            self._send_json(200, updated)
+
+        def do_DELETE(self) -> None:
+            parsed = urllib.parse.urlsplit(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+            if not self._check_auth(parsed):
+                return
+            path = parsed.path
+
+            m_del = re.match(r"^/api/chats/([^/]+)/sandbox/file$", path)
+            if m_del:
+                cid = m_del.group(1)
+                if not app.db.get_chat(cid, include_messages=False):
+                    self._send_json(404, {"error": "Chat not found"})
+                    return
+                rel = qs.get("path", [""])[0]
+                try:
+                    ok = app.sandboxes.get(cid).delete_file(rel)
+                    self._send_json(200 if ok else 404, {"ok": ok, "sandbox": app.sandbox_info_payload(cid)})
+                except (ValueError, FileNotFoundError) as e:
+                    self._send_json(400, {"error": str(e)})
+                return
+
+            if path.startswith("/api/compactions/"):
+                try:
+                    comp_id = int(path[len("/api/compactions/") :].strip("/"))
+                except ValueError:
+                    self._send_json(400, {"error": "Invalid compaction id"})
+                    return
+                existing = app.db.get_compaction(comp_id)
+                if not existing:
+                    self._send_json(404, {"error": "Compaction not found"})
+                    return
+                app.db.delete_compaction(comp_id)
+                full = app.db.get_chat(existing["chat_id"], include_messages=True)
+                usage = app.chat_context_usage(full, use_server=True) if full else None
+                self._send_json(200, {"ok": True, "context_usage": usage})
+                return
+
+            if not path.startswith("/api/chats/"):
+                self._send_json(404, {"error": "Unknown endpoint"})
+                return
+            cid = path[len("/api/chats/") :].strip("/")
+            app.cancel_active_stream(chat_id=cid)
+            ok = app.db.delete_chat(cid)
+            if ok:
+                app.sandboxes.delete_chat_sandbox(cid)
+            self._send_json(200 if ok else 404, {"ok": ok})
+
+        def _handle_sandbox_upload(self, cid: str, qs: dict[str, list[str]]) -> None:
+            if not app.db.get_chat(cid, include_messages=False):
+                self._send_json(404, {"error": "Chat not found"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0") or 0)
+            except ValueError:
+                self._send_json(400, {"error": "Invalid Content-Length"})
+                return
+            max_req = _sb.MAX_UPLOAD_BYTES + 2 * 1024 * 1024
+            if length < 0 or length > max_req:
+                self._send_json(413, {"error": f"Upload exceeds {_sb.MAX_UPLOAD_BYTES // (1024 * 1024)} MiB limit"})
+                return
+            raw_body = self.rfile.read(length) if length > 0 else b""
+            ctype = self.headers.get("Content-Type") or "application/octet-stream"
+            sb = app.sandboxes.get(cid)
+            uploaded: list[dict[str, Any]] = []
+            try:
+                if ctype.lower().startswith("multipart/form-data"):
+                    items = _parse_multipart_files(ctype, raw_body)
+                    if not items:
+                        self._send_json(400, {"error": "No files found in multipart upload"})
+                        return
+                    for fname, fdata in items:
+                        uploaded.append(sb.upload_file(fname, fdata))
+                else:
+                    raw_name = qs.get("filename", [""])[0] or self.headers.get("X-Filename", "")
+                    fname = urllib.parse.unquote(raw_name).strip() or "uploaded_file"
+                    uploaded.append(sb.upload_file(fname, raw_body))
+                app.db.set_sandbox_expired_note(cid, "")
+            except ValueError as e:
+                self._send_json(400, {"error": str(e)})
+                return
+            except Exception as e:
+                self._send_json(500, {"error": str(e)})
+                return
+            self._send_json(
+                201,
+                {
+                    "ok": True,
+                    "files": uploaded,
+                    "has_image": any(u.get("is_image") for u in uploaded),
+                    "sandbox": app.sandbox_info_payload(cid),
+                },
+            )
+
+        def _handle_manual_compact(self, chat_id: str, body: dict[str, Any]) -> None:
+            chat = app.db.get_chat(chat_id, include_messages=True)
+            if not chat:
+                self._send_json(404, {"error": "Chat not found"})
+                return
+            custom = str(body.get("custom_instructions") or "").strip()
+            want_stream = bool(body.get("stream", False))
+            mode = chat["mode"]
+            uploads = app.sandboxes.get(chat_id).list_categorized()["uploads"] if mode == "sandbox" else None
+            sys_p = _te.system_prompt_for_mode(mode, chat.get("workdir") or "", app.sandboxes.allow_network, uploads=uploads, sandbox_engine=app.sandboxes.engine)
+            t_tok = app.get_tools_overhead_tokens(mode) if mode in ("sandbox", "host") else 0
+            phys = app.get_physical_ctx()
+            active_max = min(int(chat.get("max_context_tokens") or phys), phys)
+            if want_stream:
+                self._sse_headers()
+                sse_lock = threading.Lock()
+                try:
+                    res = _cp.run_compaction(
+                        app.db, app.llama_port, chat_id,
+                        physical_ctx=phys, active_max_ctx=active_max,
+                        system_prompt=sys_p, tools_overhead_tokens=t_tok,
+                        custom_instructions=custom,
+                        status_cb=lambda msg: self._sse_send_raw(sse_lock, "compacting", {"status": msg}),
+                    )
+                    fresh = app.db.get_chat(chat_id, include_messages=True)
+                    assert fresh is not None
+                    res["context_usage"] = app.chat_context_usage(fresh, use_server=True)
+                    self._sse_send_raw(sse_lock, "compacted", res)
+                    self._sse_send_raw(sse_lock, "context_usage", res["context_usage"])
+                    self._sse_send_raw(sse_lock, "done", {"ok": True})
+                except Exception as e:
+                    self._sse_send_raw(sse_lock, "error", {"error": str(e)})
+                    self._sse_send_raw(sse_lock, "done", {"ok": False})
+                return
+            try:
+                res = _cp.run_compaction(
+                    app.db, app.llama_port, chat_id,
+                    physical_ctx=phys, active_max_ctx=active_max,
+                    system_prompt=sys_p, tools_overhead_tokens=t_tok,
+                    custom_instructions=custom,
+                )
+                fresh = app.db.get_chat(chat_id, include_messages=True)
+                assert fresh is not None
+                res["context_usage"] = app.chat_context_usage(fresh, use_server=True)
+                self._send_json(200, res)
+            except Exception as e:
+                self._send_json(500, {"error": str(e)})
+
+        def _handle_chat_stream(self, body: dict[str, Any]) -> None:
+            chat_id = str(body.get("chat_id", ""))
+            user_text = str(body.get("message", "")).strip()
+            chat = app.db.get_chat(chat_id, include_messages=True)
+            if not chat:
+                self._send_json(404, {"error": "Chat not found"})
+                return
+            if not user_text:
+                self._send_json(400, {"error": "Empty message"})
+                return
+
+            patch_fields: dict[str, Any] = {}
+            for k in ("mode", "reasoning_effort", "workdir"):
+                if k in body and body[k] is not None:
+                    patch_fields[k] = body[k]
+            if patch_fields:
+                updated = app.db.update_chat(chat_id, patch_fields)
+                if updated:
+                    chat.update(updated)
+
+            mode = chat["mode"]
+            is_compact_cmd = user_text == "/compact" or user_text.startswith("/compact ")
+
+            turn_id = uuid.uuid4().hex[:12]
+            cancel = threading.Event()
+            now0 = time.monotonic()
+            turn: dict[str, Any] = {
+                "turn_id": turn_id,
+                "chat_id": chat_id,
+                "cancel": cancel,
+                "conn": None,
+                "phase": "preparing",
+                "detail": "Tæller tokens / forbereder kontekst…",
+                "phase_started": now0,
+                "turn_started": now0,
+            }
+            # Cancel any previous active turn on this same chat before installing new one
+            app.cancel_active_stream(chat_id=chat_id)
+            with app.turns_lock:
+                app.active_turns[chat_id] = turn
+
+            self._sse_headers()
+            sse_lock = threading.Lock()
+            terminal_sent = False
+            client_gone = False
+            hb_stop = threading.Event()
+
+            def emit(event: str, data: dict[str, Any]) -> bool:
+                nonlocal client_gone
+                payload = dict(data)
+                payload.setdefault("turn_id", turn_id)
+                ok = self._sse_send_raw(sse_lock, event, payload)
+                if not ok:
+                    client_gone = True
+                return ok
+
+            def emit_terminal(event: str, data: dict[str, Any]) -> None:
+                nonlocal terminal_sent
+                if terminal_sent:
+                    return
+                terminal_sent = True
+                hb_stop.set()
+                emit(event, data)
+
+            def set_phase(phase: str, detail: str) -> None:
+                now = time.monotonic()
+                with app.turns_lock:
+                    if turn["phase"] != phase:
+                        turn["phase"] = phase
+                        turn["phase_started"] = now
+                    turn["detail"] = detail
+                emit(
+                    "phase",
+                    {
+                        "phase": phase,
+                        "detail": detail,
+                        "phase_elapsed_s": round(max(0.0, now - turn["phase_started"]), 1),
+                        "total_elapsed_s": round(max(0.0, now - turn["turn_started"]), 1),
+                    },
+                )
+
+            def _hb_loop() -> None:
+                while not hb_stop.wait(timeout=HEARTBEAT_INTERVAL_S):
+                    now = time.monotonic()
+                    with app.turns_lock:
+                        ph = turn["phase"]
+                        dt = turn["detail"]
+                        ph_s = round(max(0.0, now - turn["phase_started"]), 1)
+                        tot_s = round(max(0.0, now - turn["turn_started"]), 1)
+                    if not emit("heartbeat", {"phase": ph, "detail": dt, "phase_elapsed_s": ph_s, "total_elapsed_s": tot_s}):
+                        cancel.set()
+                        break
+
+            hb_thread = threading.Thread(target=_hb_loop, daemon=True)
+            hb_thread.start()
+
+            try:
+                emit("meta", {"chat_id": chat_id, "title": chat["title"], "mode": mode, "turn_id": turn_id})
+
+                if is_compact_cmd:
+                    custom = user_text[len("/compact") :].strip()
+                    set_phase("compacting", "Komprimerer samtale…")
+                    uploads = app.sandboxes.get(chat_id).list_categorized()["uploads"] if mode == "sandbox" else None
+                    sys_p = _te.system_prompt_for_mode(mode, chat.get("workdir") or "", app.sandboxes.allow_network, uploads=uploads, sandbox_engine=app.sandboxes.engine)
+                    t_tok = app.get_tools_overhead_tokens(mode) if mode in ("sandbox", "host") else 0
+                    res = _cp.run_compaction(
+                        app.db, app.llama_port, chat_id,
+                        physical_ctx=app.get_physical_ctx(),
+                        active_max_ctx=min(int(chat.get("max_context_tokens") or app.get_physical_ctx()), app.get_physical_ctx()),
+                        system_prompt=sys_p,
+                        tools_overhead_tokens=t_tok,
+                        custom_instructions=custom,
+                        status_cb=lambda s: set_phase("compacting", s),
+                        cancel=cancel,
+                    )
+                    fresh = app.db.get_chat(chat_id, include_messages=True)
+                    assert fresh is not None
+                    usage = app.chat_context_usage(fresh, use_server=True)
+                    res["context_usage"] = usage
+                    emit("compacted", res)
+                    emit("context_usage", usage)
+                    emit_terminal("turn_done", {"cancelled": False, "compact_only": True})
+                    return
+
+                if chat["title"] == "Ny chat" and not chat.get("messages"):
+                    title = " ".join(user_text.split())[:52]
+                    if title:
+                        app.db.update_chat(chat_id, {"title": title})
+                        chat["title"] = title
+                        emit("meta", {"chat_id": chat_id, "title": title, "mode": mode, "turn_id": turn_id})
+
+                u_toks, u_exact = _cp.count_text_tokens(user_text, app.llama_port)
+                app.db.add_message(chat_id, "user", content=user_text, token_count=(u_toks + 8 if u_exact else None))
+
+                phys_ctx = app.get_physical_ctx()
+                host_ws: _sb.HostWorkspace | None = None
+                chat_sb: _sb.ChatSandbox | None = None
+                if mode == "host":
+                    host_ws = _sb.HostWorkspace(chat.get("workdir") or app.default_workdir)
+                elif mode == "sandbox":
+                    chat_sb = app.sandboxes.get(chat_id)
+
+                mid_compactions_done = 0
+                resume_after_pause = False
+
+                for round_idx in range(MAX_TOOL_ROUNDS):
+                    if cancel.is_set():
+                        break
+                    set_phase("preparing", "Tæller tokens / forbereder kontekst…")
+                    fresh_chat = app.db.get_chat(chat_id, include_messages=True)
+                    assert fresh_chat is not None
+                    uploads = chat_sb.list_categorized()["uploads"] if chat_sb else None
+                    sys_p = _te.system_prompt_for_mode(mode, fresh_chat.get("workdir") or "", app.sandboxes.allow_network, uploads=uploads, sandbox_engine=app.sandboxes.engine)
+                    usage = app.chat_context_usage(fresh_chat, use_server=True)
+                    active_max = usage["max_context_tokens"]
+                    auto_en = usage["auto_compact_enabled"]
+                    mid_en = usage.get("mid_stream_compact_enabled", True)
+                    thresh_tok = int(active_max * usage["auto_compact_threshold"])
+
+                    need_auto = (not resume_after_pause) and auto_en and usage["total_tokens"] >= thresh_tok
+                    need_emergency = (not resume_after_pause) and usage["total_tokens"] >= max(1200, phys_ctx - 550)
+                    if need_auto or need_emergency:
+                        try:
+                            set_phase("compacting", "Komprimerer samtale…")
+                            cres = _cp.run_compaction(
+                                app.db, app.llama_port, chat_id,
+                                physical_ctx=phys_ctx,
+                                active_max_ctx=active_max,
+                                system_prompt=sys_p,
+                                tools_overhead_tokens=usage["tools_tokens"],
+                                include_all=False,
+                                force_aggressive=need_emergency,
+                                is_auto=True,
+                                status_cb=lambda s: set_phase("compacting", s),
+                                cancel=cancel,
+                            )
+                            if cres.get("skipped") and need_emergency:
+                                cres = _cp.run_compaction(
+                                    app.db, app.llama_port, chat_id,
+                                    physical_ctx=phys_ctx,
+                                    active_max_ctx=active_max,
+                                    system_prompt=sys_p,
+                                    tools_overhead_tokens=usage["tools_tokens"],
+                                    include_all=True,
+                                    force_aggressive=True,
+                                    is_auto=True,
+                                    status_cb=lambda s: set_phase("compacting", s),
+                                    cancel=cancel,
+                                )
+                            if not cres.get("skipped"):
+                                fresh_chat = app.db.get_chat(chat_id, include_messages=True)
+                                assert fresh_chat is not None
+                                usage = app.chat_context_usage(fresh_chat, use_server=True)
+                                cres["context_usage"] = usage
+                                emit("compacted", cres)
+                        except Exception as e:
+                            emit("error", {"error": f"Auto-compact fejl: {e}"})
+
+                    emit("context_usage", usage)
+                    oai_msgs = _messages_for_openai(fresh_chat, app.sandboxes.allow_network, uploads=uploads, sandbox_engine=app.sandboxes.engine)
+                    cont_tok_overhead = 0
+                    was_resumed = resume_after_pause
+                    if resume_after_pause:
+                        oai_msgs.append({"role": "user", "content": CONTINUATION_PROMPT})
+                        cont_tok_overhead = _cp.count_text_tokens(CONTINUATION_PROMPT, app.llama_port, timeout_s=1.0)[0] + 8
+                        resume_after_pause = False
+
+                    prompt_est_toks = usage["total_tokens"] + cont_tok_overhead
+                    mid_trigger_toks = min(int(active_max * 0.92), active_max - max(384, int(active_max * 0.06)))
+                    # Use full remaining physical context (never cap at 4096) so large tool calls never truncate mid-JSON
+                    safe_max_out = max(256, phys_ctx - prompt_est_toks - 64)
+                    eff_for_call = "low" if was_resumed else fresh_chat.get("reasoning_effort", "low")
+                    schemas = _te.get_tool_schemas(mode)
+                    payload: dict[str, Any] = {
+                        "model": "muse-glimmer-1.5-30b",
+                        "messages": oai_msgs,
+                        "stream": True,
+                        "max_tokens": safe_max_out,
+                        "stream_options": {"include_usage": True},
+                        "chat_template_kwargs": {"reasoning_effort": eff_for_call},
+                    }
+                    if schemas:
+                        payload["tools"] = schemas
+                        payload["tool_choice"] = "auto"
+
+                    set_phase("prefill", f"Læser prompt (prefill, {prompt_est_toks} tokens)…")
+
+                    conn = http.client.HTTPConnection("127.0.0.1", app.llama_port, timeout=240)
+                    with app.turns_lock:
+                        turn["conn"] = conn
+
+                    t0 = time.monotonic()
+                    first_gen_t: float | None = None
+                    think_t0: float | None = None
+                    think_dur_s: float | None = None
+                    think_started = False
+                    think_ended = False
+                    cur_phase_local = "prefill"
+                    speed_win: deque[tuple[float, int]] = deque()
+                    reasoning_parts: list[str] = []
+                    content_parts: list[str] = []
+                    tc_map: dict[int, dict[str, Any]] = {}
+                    think_state = {"in_think": False, "buf": ""}
+                    timings: dict[str, Any] = {}
+                    srv_usage: dict[str, Any] = {}
+                    last_stat_t = t0
+                    gen_chars = 0
+                    last_tok_check_chars = 0
+                    live_gen_toks = 0
+                    mid_triggered = False
+
+                    def _ensure_think_started() -> None:
+                        nonlocal think_started, think_t0, cur_phase_local
+                        if not think_started:
+                            think_started = True
+                            think_t0 = time.monotonic()
+                            emit("step_thinking_start", {"step": round_idx})
+                        if cur_phase_local != "thinking":
+                            cur_phase_local = "thinking"
+                            set_phase("thinking", "Tænker…")
+
+                    def _ensure_think_ended() -> None:
+                        nonlocal think_ended, think_dur_s
+                        if think_started and not think_ended:
+                            think_ended = True
+                            think_dur_s = round(max(0.0, time.monotonic() - (think_t0 or t0)), 1)
+                            emit("step_thinking_end", {"step": round_idx, "duration_s": think_dur_s})
+
+                    try:
+                        conn.request(
+                            "POST",
+                            "/v1/chat/completions",
+                            body=json.dumps(payload).encode("utf-8"),
+                            headers={"Content-Type": "application/json"},
+                        )
+                        resp = conn.getresponse()
+                        if resp.status != 200:
+                            err_body = resp.read().decode("utf-8", errors="replace")[:800]
+                            raise RuntimeError(f"llama-server HTTP {resp.status}: {err_body}")
+
+                        while not cancel.is_set():
+                            raw_line = resp.readline()
+                            if not raw_line:
+                                break
+                            line = raw_line.decode("utf-8", errors="replace").strip()
+                            if not line.startswith("data:"):
+                                continue
+                            data_s = line[5:].strip()
+                            if data_s == "[DONE]":
+                                break
+                            try:
+                                chunk = json.loads(data_s)
+                            except json.JSONDecodeError:
+                                continue
+
+                            if chunk.get("timings"):
+                                timings = chunk["timings"]
+                            if chunk.get("usage"):
+                                srv_usage = chunk["usage"]
+
+                            choices = chunk.get("choices") or []
+                            if not choices:
+                                continue
+                            delta = choices[0].get("delta") or {}
+
+                            rc = delta.get("reasoning_content")
+                            if rc:
+                                _ensure_think_started()
+                                reasoning_parts.append(rc)
+                                gen_chars += len(rc)
+                                if not emit("thinking", {"delta": rc, "step": round_idx}):
+                                    cancel.set()
+                                    break
+
+                            ct = delta.get("content")
+                            if ct:
+                                gen_chars += len(ct)
+                                for kind, txt in _parse_inline_thinking_chunk(ct, think_state):
+                                    if kind == "thinking":
+                                        _ensure_think_started()
+                                        reasoning_parts.append(txt)
+                                        if not emit("thinking", {"delta": txt, "step": round_idx}):
+                                            cancel.set()
+                                            break
+                                    else:
+                                        _ensure_think_ended()
+                                        if cur_phase_local != "generating":
+                                            cur_phase_local = "generating"
+                                            set_phase("generating", "Genererer svar…")
+                                        content_parts.append(txt)
+                                        if not emit("content", {"delta": txt, "step": round_idx}):
+                                            cancel.set()
+                                            break
+
+                            for tc in delta.get("tool_calls") or []:
+                                _ensure_think_ended()
+                                if cur_phase_local != "generating":
+                                    cur_phase_local = "generating"
+                                    set_phase("generating", "Forbereder værktøjskald…")
+                                idx = int(tc.get("index", 0))
+                                slot = tc_map.setdefault(
+                                    idx,
+                                    {
+                                        "id": tc.get("id") or f"call_{uuid.uuid4().hex[:10]}",
+                                        "type": "function",
+                                        "function": {"name": "", "arguments": ""},
+                                    },
+                                )
+                                if tc.get("id"):
+                                    slot["id"] = tc["id"]
+                                fn = tc.get("function") or {}
+                                if fn.get("name"):
+                                    slot["function"]["name"] += fn["name"]
+                                    gen_chars += len(fn["name"])
+                                if fn.get("arguments"):
+                                    slot["function"]["arguments"] += fn["arguments"]
+                                    gen_chars += len(fn["arguments"])
+
+                            now = time.monotonic()
+                            if gen_chars > 0 and first_gen_t is None:
+                                first_gen_t = now
+                            srv_c = int(srv_usage.get("completion_tokens") or timings.get("predicted_n") or 0)
+                            srv_p = int(srv_usage.get("prompt_tokens") or timings.get("prompt_n") or prompt_est_toks)
+                            est_c = (gen_chars + 2) // 3
+                            live_gen_toks = max(srv_c, est_c)
+                            if mid_en and (srv_p + live_gen_toks) >= int(active_max * 0.70) and (gen_chars - last_tok_check_chars) >= 180:
+                                last_tok_check_chars = gen_chars
+                                combined = "".join(reasoning_parts) + "".join(content_parts)
+                                exact_c, is_ex = _cp.count_text_tokens(combined, app.llama_port, timeout_s=0.6)
+                                if is_ex:
+                                    live_gen_toks = max(srv_c, exact_c)
+
+                            if first_gen_t is not None and (now - last_stat_t) >= 0.25:
+                                last_stat_t = now
+                                speed_win.append((now, live_gen_toks))
+                                while len(speed_win) > 2 and (now - speed_win[0][0]) > 3.0:
+                                    speed_win.popleft()
+                                dt_win = now - speed_win[0][0]
+                                live_tps = (live_gen_toks - speed_win[0][1]) / dt_win if dt_win >= 0.35 else live_gen_toks / max(now - first_gen_t, 0.05)
+                                avg_tps = live_gen_toks / max(now - first_gen_t, 0.05)
+                                srv_tps = float(timings.get("predicted_per_second") or 0.0)
+                                cur_tot = srv_p + live_gen_toks
+                                emit(
+                                    "stats",
+                                    {
+                                        "tok_s": round(srv_tps if srv_tps > 0 else max(0.0, live_tps), 1),
+                                        "avg_tok_s": round(srv_tps if srv_tps > 0 else max(0.0, avg_tps), 1),
+                                        "live": srv_tps <= 0,
+                                        "prompt_tokens": srv_p,
+                                        "completion_tokens": live_gen_toks,
+                                        "total_tokens": cur_tot,
+                                        "max_context_tokens": active_max,
+                                        "physical_ctx": phys_ctx,
+                                        "pct": round(min(100.0, (cur_tot / max(active_max, 1)) * 100.0), 1),
+                                    },
+                                )
+
+                            if mid_en and not tc_map and (srv_p + live_gen_toks) >= mid_trigger_toks:
+                                mid_triggered = True
+                                break
+                    finally:
+                        with app.turns_lock:
+                            if turn.get("conn") is conn:
+                                turn["conn"] = None
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+
+                    if think_state["buf"]:
+                        if think_state["in_think"]:
+                            _ensure_think_started()
+                            reasoning_parts.append(think_state["buf"])
+                            emit("thinking", {"delta": think_state["buf"], "step": round_idx})
+                        else:
+                            _ensure_think_ended()
+                            content_parts.append(think_state["buf"])
+                            emit("content", {"delta": think_state["buf"], "step": round_idx})
+                    _ensure_think_ended()
+
+                    full_reasoning = "".join(reasoning_parts)
+                    full_content = "".join(content_parts)
+                    tool_calls = [tc_map[k] for k in sorted(tc_map)]
+
+                    if mid_triggered and not cancel.is_set():
+                        pct_now = round(min(100.0, ((prompt_est_toks + live_gen_toks) / max(active_max, 1)) * 100.0), 1)
+                        # Historical thinking excluded from token count!
+                        asst_tok_p, a_ex_p = _cp.count_text_tokens(full_content, app.llama_port, timeout_s=1.0)
+                        paused_meta = {
+                            "paused_mid_stream": True,
+                            "total_tokens": prompt_est_toks + live_gen_toks,
+                            "max_context_tokens": active_max,
+                            "pct": pct_now,
+                            "thinking_duration_s": think_dur_s,
+                        }
+                        saved_p = app.db.add_message(
+                            chat_id, "assistant", content=full_content, reasoning_content=full_reasoning,
+                            meta=paused_meta, token_count=(asst_tok_p + 8 if a_ex_p else None),
+                        )
+                        emit("assistant_saved", {"message_id": saved_p["id"], "step": round_idx, "stats": paused_meta})
+
+                        if mid_compactions_done >= MAX_MID_STREAM_COMPACTIONS:
+                            emit(
+                                "mid_stream_limit",
+                                {
+                                    "message": (
+                                        f"Nåede loftet på {MAX_MID_STREAM_COMPACTIONS} mid-stream auto-komprimeringer for denne besked "
+                                        "— afsluttede sikkert. Send 'fortsæt' eller hæv kontekstvinduet."
+                                    )
+                                },
+                            )
+                            break
+
+                        mid_compactions_done += 1
+                        pause_msg = (
+                            f"Kontekst næsten fuld ({pct_now:.0f} %) — pauser tænkning og komprimerer "
+                            f"({mid_compactions_done}/{MAX_MID_STREAM_COMPACTIONS})…"
+                        )
+                        set_phase("compacting", pause_msg)
+                        emit(
+                            "mid_stream_pause",
+                            {
+                                "pct": pct_now,
+                                "tokens": prompt_est_toks + live_gen_toks,
+                                "max_context_tokens": active_max,
+                                "attempt": mid_compactions_done,
+                                "max_attempts": MAX_MID_STREAM_COMPACTIONS,
+                                "status": pause_msg,
+                            },
+                        )
+                        time.sleep(0.25)
+                        cres = _cp.run_compaction(
+                            app.db, app.llama_port, chat_id,
+                            physical_ctx=phys_ctx,
+                            active_max_ctx=active_max,
+                            system_prompt=sys_p,
+                            tools_overhead_tokens=usage["tools_tokens"],
+                            paused_thinking=full_reasoning,
+                            paused_content=full_content,
+                            include_all=True,
+                            force_aggressive=True,
+                            is_auto=True,
+                            status_cb=lambda s: set_phase("compacting", s),
+                            cancel=cancel,
+                        )
+                        if cres.get("skipped"):
+                            emit("error", {"error": "Mid-stream komprimering sprunget over — stopper sikkert."})
+                            break
+                        fresh_after = app.db.get_chat(chat_id, include_messages=True)
+                        assert fresh_after is not None
+                        new_usage = app.chat_context_usage(fresh_after, use_server=True)
+                        cres["context_usage"] = new_usage
+                        cres["mid_stream"] = True
+                        emit("compacted", cres)
+                        emit("context_usage", new_usage)
+                        emit("mid_stream_resume", {"status": "Fortsætter automatisk fra delkonklusionerne…"})
+                        resume_after_pause = True
+                        continue
+
+                    if mode in ("sandbox", "host") and not tool_calls and full_content:
+                        cleaned, fallback = _te.extract_fallback_tool_calls(full_content)
+                        if fallback:
+                            full_content = cleaned
+                            tool_calls = fallback
+
+                    dt = max(time.monotonic() - t0, 1e-3)
+                    tok_s = float(timings.get("predicted_per_second") or 0.0)
+                    p_toks = int(srv_usage.get("prompt_tokens") or timings.get("prompt_n") or 0)
+                    c_toks = int(srv_usage.get("completion_tokens") or timings.get("predicted_n") or 0)
+                    if tok_s <= 0 and c_toks > 0:
+                        tok_s = c_toks / dt
+                    stats = {
+                        "tok_s": round(tok_s, 2),
+                        "prompt_tokens": p_toks,
+                        "completion_tokens": c_toks,
+                        "total_tokens": p_toks + c_toks,
+                        "max_context_tokens": active_max,
+                        "physical_ctx": phys_ctx,
+                        "pct": round(min(100.0, ((p_toks + c_toks) / max(active_max, 1)) * 100.0), 1),
+                        "elapsed_s": round(dt, 2),
+                        "thinking_duration_s": think_dur_s,
+                        "cancelled": cancel.is_set(),
+                    }
+                    emit("stats", stats)
+
+                    invalid_tc_ids: dict[str, str] = {}
+                    for tc in tool_calls:
+                        raw_args = tc["function"].get("arguments") or "{}"
+                        if isinstance(raw_args, str):
+                            try:
+                                parsed_a = json.loads(raw_args)
+                                if not isinstance(parsed_a, dict):
+                                    raise json.JSONDecodeError("arguments must be object", raw_args, 0)
+                            except json.JSONDecodeError as je:
+                                invalid_tc_ids[tc["id"]] = (
+                                    f"Tool-kald '{tc['function']['name']}' havde afbrudt/ugyldig JSON ({je.msg}). "
+                                    "Prøv igen med en kortere eller opdelt fil."
+                                )
+                                tc["function"]["arguments"] = json.dumps({"_truncated_invalid_json": True})
+
+                    # Token count excludes reasoning_content (Fase 6 Del 1)
+                    asst_txt_for_tok = full_content + ("\n" + json.dumps(tool_calls, ensure_ascii=False) if tool_calls else "")
+                    a_tok, a_exact = _cp.count_text_tokens(asst_txt_for_tok, app.llama_port)
+                    saved_msg = app.db.add_message(
+                        chat_id,
+                        "assistant",
+                        content=full_content,
+                        reasoning_content=full_reasoning,
+                        tool_calls=tool_calls or None,
+                        meta=stats,
+                        token_count=(a_tok + 8 if a_exact else None),
+                    )
+                    emit("assistant_saved", {"message_id": saved_msg["id"], "step": round_idx, "stats": stats, "has_tool_calls": bool(tool_calls)})
+
+                    if cancel.is_set() or not tool_calls or mode == "chat":
+                        break
+
+                    backend = chat_sb if mode == "sandbox" else host_ws
+                    assert backend is not None
+                    for tc in tool_calls:
+                        if cancel.is_set():
+                            break
+                        tc_id = tc["id"]
+                        tname = tc["function"]["name"]
+                        if tc_id in invalid_tc_ids:
+                            result = {"error": invalid_tc_ids[tc_id]}
+                            result_s = json.dumps(result, ensure_ascii=False)
+                            tr_tok, tr_ex = _cp.count_text_tokens(result_s, app.llama_port)
+                            app.db.add_message(
+                                chat_id, "tool", content=result_s, tool_call_id=tc_id, tool_name=tname,
+                                meta={"env": mode, "invalid_json": True, "duration_s": 0.0},
+                                token_count=(tr_tok + 8 if tr_ex else None),
+                            )
+                            emit("tool_result", {"id": tc_id, "name": tname, "result": result, "env": mode, "duration_s": 0.0})
+                            continue
+
+                        raw_args = tc["function"].get("arguments") or "{}"
+                        args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                        emit("tool_call", {"id": tc_id, "name": tname, "args": args, "env": mode, "step": round_idx})
+
+                        need_approval = False
+                        if mode == "host":
+                            if tname in _te.MUTATING_TOOLS:
+                                need_approval = True
+                            elif tname in _te.READ_ONLY_TOOLS:
+                                need_approval = not app.auto_approve_host_ro
+                            else:
+                                need_approval = True
+                        else:
+                            if tname == "run_command" and app.sandboxes.allow_network:
+                                need_approval = not app.auto_approve_net_cmd
+                            elif tname in _te.MUTATING_TOOLS:
+                                need_approval = not app.auto_run_sandbox
+                            else:
+                                need_approval = False
+
+                        if need_approval:
+                            set_phase("approval", f"Afventer godkendelse: {tname}")
+                            preview = _te.build_approval_preview(backend, tname, args)
+                            aid, ev = app.register_approval(chat_id, tname, mode, preview, args)
+                            emit(
+                                "approval_required",
+                                {
+                                    "approval_id": aid,
+                                    "tool_call_id": tc_id,
+                                    "name": tname,
+                                    "env": mode,
+                                    "preview": preview,
+                                    "args": args,
+                                    "network": app.sandboxes.allow_network if mode == "sandbox" else None,
+                                    "workdir": str(host_ws.workdir) if host_ws else "/workspace",
+                                },
+                            )
+                            while not ev.wait(timeout=0.3):
+                                if cancel.is_set():
+                                    break
+                            decision = app.pop_approval_decision(aid)
+                            if decision != "approve" or cancel.is_set():
+                                result = {"denied": True, "reason": "User denied tool call or cancelled generation."}
+                                result_s = json.dumps(result, ensure_ascii=False)
+                                tr_tok, tr_ex = _cp.count_text_tokens(result_s, app.llama_port)
+                                app.db.add_message(
+                                    chat_id, "tool", content=result_s, tool_call_id=tc_id, tool_name=tname,
+                                    meta={"env": mode, "denied": True, "duration_s": 0.0},
+                                    token_count=(tr_tok + 8 if tr_ex else None),
+                                )
+                                emit("tool_result", {"id": tc_id, "name": tname, "result": result, "env": mode, "duration_s": 0.0})
+                                continue
+
+                        set_phase("tool", f"Kører værktøj: {tname}…")
+                        out_before = _snapshot_outputs(chat_sb) if (chat_sb and tname in _te.MUTATING_TOOLS) else {}
+                        t_tool0 = time.monotonic()
+                        try:
+                            raw_result = _te.execute_tool(backend, tname, args, allow_network=(app.sandboxes.allow_network if mode == "sandbox" else False))
+                            result = _te.truncate_tool_output(raw_result, active_max, env=mode, backend=backend)
+                        except Exception as e:
+                            result = {"error": str(e)}
+                        tool_dur_s = round(max(0.0, time.monotonic() - t_tool0), 2)
+
+                        new_outputs: list[dict[str, Any]] = []
+                        if chat_sb and tname in _te.MUTATING_TOOLS:
+                            new_outputs = _diff_outputs(chat_sb, out_before)
+                            # Always ensure explicit export_file/create_zip output surfaces as a Download card
+                            if tname in ("export_file", "create_zip") and "path" in result and not new_outputs:
+                                new_outputs.append(result)
+
+                        result_s = json.dumps(result, ensure_ascii=False)
+                        tr_tok, tr_ex = _cp.count_text_tokens(result_s, app.llama_port)
+                        tool_meta: dict[str, Any] = {
+                            "env": mode,
+                            "duration_s": tool_dur_s,
+                            "truncated": bool(result.get("truncated_for_context") or result.get("truncated")),
+                        }
+                        if new_outputs:
+                            tool_meta["outputs"] = new_outputs
+                        app.db.add_message(
+                            chat_id, "tool", content=result_s, tool_call_id=tc_id, tool_name=tname,
+                            meta=tool_meta, token_count=(tr_tok + 8 if tr_ex else None),
+                        )
+                        emit("tool_result", {"id": tc_id, "name": tname, "result": result, "env": mode, "duration_s": tool_dur_s, "outputs": new_outputs})
+                        if new_outputs:
+                            emit("outputs_created", {"files": new_outputs})
+
+                        if chat_sb and (tname in _te.MUTATING_TOOLS or result.get("saved_full_output")):
+                            emit("files_updated", {"sandbox": app.sandbox_info_payload(chat_id)})
+
+                after_chat = app.db.get_chat(chat_id, include_messages=True)
+                if after_chat:
+                    emit("context_usage", app.chat_context_usage(after_chat, use_server=True))
+                if cancel.is_set():
+                    emit_terminal("turn_aborted", {"cancelled": True, "client_disconnected": client_gone})
+                else:
+                    emit_terminal("turn_done", {"cancelled": False})
+            except Exception as e:
+                if cancel.is_set():
+                    emit_terminal("turn_aborted", {"cancelled": True})
+                else:
+                    emit("error", {"error": str(e)})
+                    emit_terminal("turn_error", {"error": str(e)})
+            finally:
+                hb_stop.set()
+                hb_thread.join(timeout=1.0)
+                with app.turns_lock:
+                    if app.active_turns.get(chat_id) is turn:
+                        app.active_turns.pop(chat_id, None)
+
+    return Handler
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Muse Glimmer 1.5 local web backend")
+    parser.add_argument("--port", type=int, default=8081)
+    parser.add_argument("--llama-port", type=int, default=8080)
+    parser.add_argument("--workdir", default=str(pathlib.Path.home()))
+    parser.add_argument("--token-file", default=str(_sm.TOKEN_FILE))
+    args = parser.parse_args()
+
+    tok_path = pathlib.Path(args.token_file)
+    tok_path.parent.mkdir(parents=True, exist_ok=True)
+    if tok_path.exists():
+        token = tok_path.read_text().strip()
+    else:
+        token = secrets.token_urlsafe(32)
+        tok_path.write_text(token)
+        os.chmod(tok_path, 0o600)
+
+    app = AppState(web_port=args.port, llama_port=args.llama_port, token=token, default_workdir=args.workdir)
+    httpd = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(app))
+    httpd.daemon_threads = True
+
+    def _sig_handler(_signum: int, _frame: Any) -> None:
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    for sig_name in ("SIGTERM", "SIGINT", "SIGBREAK"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _sig_handler)
+            except (OSError, ValueError):
+                pass
+
+    _sm.WEB_PID_FILE.write_text(str(os.getpid()))
+    st = _sm.read_state()
+    st["web_port"] = args.port
+    st["web_pid"] = os.getpid()
+    st["default_workdir"] = args.workdir
+    _sm.write_state(st)
+
+    print(
+        f"Muse Glimmer web backend listening on http://127.0.0.1:{args.port} "
+        f"(llama=127.0.0.1:{args.llama_port}, sandbox={app.sandboxes.engine}, cap={app.sandboxes.mem_cap_label()})",
+        flush=True,
+    )
+    try:
+        httpd.serve_forever()
+    finally:
+        app.shutdown()
+        httpd.server_close()
+        _sm.WEB_PID_FILE.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    main()

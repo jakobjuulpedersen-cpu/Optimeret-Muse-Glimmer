@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="da" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Muse Glimmer 1.5</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="shell" id="appShell">
+    <!-- Left Sidebar -->
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-top">
+        <div class="brand">
+          <span class="brand-dot"></span>
+          <span>Muse Glimmer</span>
+        </div>
+        <button id="themeToggle" class="icon-btn" title="Skift mørkt/lyst tema">◐</button>
+      </div>
+
+      <button id="newChatBtn" class="new-chat-btn">+ Ny chat</button>
+
+      <div class="search-wrap">
+        <input id="searchInput" type="search" placeholder="Søg i chats…" autocomplete="off" />
+      </div>
+
+      <div class="sidebar-tabs">
+        <button id="tabActive" class="tab-btn active">Chats</button>
+        <button id="tabArchived" class="tab-btn">Arkiv</button>
+      </div>
+
+      <div id="chatList" class="chat-list"></div>
+    </aside>
+
+    <!-- Main Area -->
+    <main class="main" id="mainPane">
+      <!-- Drag & Drop Overlay -->
+      <div id="dropOverlay" class="drop-overlay hidden">
+        <div class="drop-overlay-box">
+          <div class="drop-overlay-title">Slip filer for at uploade til sandkassen</div>
+          <div class="drop-overlay-sub">Gemmes isoleret i /workspace/uploads/ · alle filtyper tilladt</div>
+        </div>
+      </div>
+
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="sidebarToggle" class="icon-btn" title="Vis/skjul sidebar">☰</button>
+          <input id="chatTitleInput" class="title-input" value="Ny chat" spellcheck="false" />
+        </div>
+
+        <div class="topbar-center">
+          <div class="mode-switch" role="group" aria-label="Arbejdsmiljø">
+            <button data-mode="chat" class="mode-btn">Chat</button>
+            <button data-mode="sandbox" class="mode-btn active safe">
+              <span class="badge-dot safe"></span>Sandkasse
+            </button>
+            <button data-mode="host" class="mode-btn danger">
+              <span class="badge-dot danger"></span>Host PC
+            </button>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <button id="resetSandboxBtn" class="pill-btn safe-outline" title="Dræb processer og slet alt i denne chats sandkasse">
+            Nulstil sandkasse
+          </button>
+          <button id="filesToggle" class="pill-btn">
+            Filer <span id="fileCountBadge" class="count-badge">0</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Context Control Strip -->
+      <div id="envStrip" class="env-strip sandbox">
+        <div id="sandboxControls" class="env-controls">
+          <span class="env-badge safe">Isoleret Airlock · bwrap + Python 3.12 · 0 host-adgang</span>
+          <label class="toggle">
+            <input type="checkbox" id="autoRunToggle" checked />
+            <span>Auto-kør</span>
+          </label>
+          <label class="toggle">
+            <input type="checkbox" id="netToggle" />
+            <span>Tillad netværk</span>
+          </label>
+          <label class="toggle hidden" id="netAutoWrap">
+            <input type="checkbox" id="netAutoToggle" />
+            <span>Auto-godkend netværkskommandoer</span>
+          </label>
+        </div>
+        <div id="hostControls" class="env-controls hidden">
+          <span class="env-badge danger">Host PC · skrivning og kommandoer kræver altid godkendelse</span>
+          <input id="workdirInput" class="workdir-input" placeholder="/sti/til/projekt" />
+          <button id="saveWorkdirBtn" class="pill-btn">Sæt mappe</button>
+          <label class="toggle">
+            <input type="checkbox" id="hostRoToggle" />
+            <span>Auto-godkend read-only</span>
+          </label>
+        </div>
+        <div id="chatControls" class="env-controls hidden">
+          <span class="env-badge neutral">Ren samtale · ingen værktøjer eller kodeeksekvering</span>
+        </div>
+      </div>
+
+      <!-- Expired Sandbox Notice -->
+      <div id="expiredNotice" class="expired-banner hidden">
+        <span>Sandkasse-filer udløb og blev ryddet automatisk.</span>
+      </div>
+
+      <!-- Messages -->
+      <section id="messagesWrap" class="messages-wrap">
+        <div id="messages" class="messages">
+          <div class="empty-state" id="emptyState">
+            <h1>Muse Glimmer 1.5</h1>
+            <p>Kører 100 % lokalt på Radeon 780M · IQ2_XS + DFlash-2 SoA · NumPy/SciPy/MATLAB airlock</p>
+            <div class="empty-chips">
+              <button class="chip" data-prompt="Skriv og test et kort Python-script der benchmarker matrix-multiplikation i /workspace og eksporter resultatet til /workspace/outputs/.">Test Python i sandkasse</button>
+              <button class="chip" data-prompt="Skriv en C++20 ring-buffer med percentile()-metode og <cassert>-tests, kompiler med g++ -std=c++20 og kør den.">Skriv &amp; kør C++20</button>
+              <button class="chip" data-prompt="Forklar kort forskellen på cache-line coalescing og bank conflicts på RDNA3.">Forklar RDNA3-hukommelse</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Composer -->
+      <footer class="composer-wrap">
+        <div class="composer">
+          <!-- Live Turn Status / Spinner / Stopwatch -->
+          <div id="liveStatusBar" class="live-status hidden" role="status" aria-live="polite">
+            <span class="spinner" aria-hidden="true"></span>
+            <span id="liveStatusText" class="live-status-text">Forbereder…</span>
+            <span id="liveStopwatch" class="live-stopwatch">0:00</span>
+          </div>
+          <div id="compactBanner" class="compact-banner hidden">Komprimerer samtale…</div>
+          <div id="imageNoteBanner" class="image-note-banner hidden">
+            <span>Muse er tekst-only og kan kun behandle billedet via Python/kode, ikke se det visuelt.</span>
+            <button id="imageNoteClose" class="mini-btn" title="Luk">✕</button>
+          </div>
+          <textarea id="promptInput" rows="2" placeholder="Skriv en besked… (Enter sender, Shift+Enter ny linje, /compact [fokus], eller træk filer ind)"></textarea>
+          <div class="composer-bar">
+            <div class="composer-left">
+              <button id="composerUploadBtn" class="pill-btn" type="button" title="Upload filer til sandkassens /workspace/uploads/">📎 Upload</button>
+              <label class="select-wrap" title="Reasoning effort">
+                <span>Tænkedybde</span>
+                <select id="effortSelect">
+                  <option value="low" selected>low</option>
+                  <option value="medium">medium</option>
+                  <option value="high">high</option>
+                  <option value="xhigh">xhigh</option>
+                </select>
+              </label>
+            </div>
+            <div class="composer-right">
+              <button id="stopBtn" class="stop-btn hidden" type="button">Stop</button>
+              <button id="sendBtn" class="send-btn" type="button">Send</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Live Status Bar -->
+        <div class="statusbar">
+          <span id="statServer" class="stat-item"><span class="dot"></span>Forbinder…</span>
+          <span id="statSpeed" class="stat-item">— tok/s</span>
+          <button id="ctxIndicatorBtn" class="ctx-indicator" type="button" title="Klik for kontekstvindue &amp; compacting">
+            <span id="statCtx">0 / 16 384 tok (0 %)</span>
+            <span class="ctx-bar"><span id="ctxBarFill" class="ctx-bar-fill green"></span></span>
+          </button>
+          <span id="statGpu" class="stat-item">GPU: —</span>
+          <span id="statRam" class="stat-item">Fri RAM: —</span>
+          <span id="statEnv" class="stat-item stat-env safe">Sandkasse</span>
+          <label class="stat-profile">
+            <select id="profileSelect" title="Skift llama-server profil">
+              <option value="code">dm=11 Standard</option>
+              <option value="free">dm=4 Chat</option>
+              <option value="base">Base (uden drafter)</option>
+            </select>
+          </label>
+        </div>
+
+        <!-- Context & Compacting Popover -->
+        <div id="ctxPopover" class="ctx-popover hidden" role="dialog" aria-label="Kontekstvindue og compacting">
+          <div class="pop-header">
+            <span>Kontekstvindue &amp; Compacting</span>
+            <button id="ctxPopoverClose" class="mini-btn" title="Luk">✕</button>
+          </div>
+          <div class="pop-section">
+            <div class="pop-row">
+              <label for="ctxSnapSlider">Kontekststørrelse</label>
+              <strong id="ctxSnapValue" class="pop-mono">16K (16 384 tok)</strong>
+            </div>
+            <input id="ctxSnapSlider" type="range" min="0" max="3" step="1" value="2" class="pop-slider" />
+            <div id="ctxSnapTicks" class="snap-ticks"></div>
+            <div class="pop-hint" id="ctxSnapRamHint">Estimeret GPU: — · Fri RAM: —</div>
+            <div id="ctxConfirmRow" class="confirm-row hidden">
+              <button id="ctxCancelBtn" class="pill-btn" type="button">Annullér</button>
+              <button id="ctxConfirmBtn" class="send-btn" type="button">Bekræft &amp; genindlæs model</button>
+            </div>
+          </div>
+          <div class="pop-section">
+            <div class="pop-row">
+              <label class="toggle"><input id="autoCompactToggle" type="checkbox" checked /><span>Auto-compact</span></label>
+              <label class="pop-inline">Tærskel
+                <select id="compactThreshSelect">
+                  <option value="75">75 %</option>
+                  <option value="80" selected>80 %</option>
+                  <option value="85">85 %</option>
+                  <option value="90">90 %</option>
+                </select>
+              </label>
+            </div>
+            <label class="toggle">
+              <input id="midStreamToggle" type="checkbox" checked />
+              <span>Auto-compact under tænkning (ved ~92 %)</span>
+            </label>
+            <div class="pop-row">
+              <label for="keepTurnsInput">Behold seneste ture</label>
+              <input id="keepTurnsInput" type="number" min="1" max="8" value="2" class="pop-num sm" />
+            </div>
+          </div>
+          <div class="pop-section">
+            <input id="compactFocusInput" type="text" class="pop-text" placeholder="Valgfrit fokus (fx behold C++ fejl &amp; filstier)" />
+            <button id="compactNowBtn" class="pill-btn" style="width:100%">Komprimér nu</button>
+          </div>
+        </div>
+      </footer>
+    </main>
+
+    <!-- Right Sandkasse Airlock Pane -->
+    <aside class="artifact-pane hidden" id="artifactPane">
+      <div class="pane-header">
+        <div>
+          <div class="pane-title">Sandkasse-airlock</div>
+          <div class="pane-sub" id="paneQuotaSub">0 B / 512 MiB · 0 host-adgang</div>
+        </div>
+        <div class="pane-header-btns">
+          <button id="refreshFilesBtn" class="icon-btn" title="Opdatér fil-liste">↻</button>
+          <button id="closePaneBtn" class="icon-btn" title="Skjul sidepanel">✕</button>
+        </div>
+      </div>
+
+      <!-- TTL & Reset Strip -->
+      <div class="ttl-strip">
+        <div class="ttl-info">
+          <span id="ttlExpiryLabel" class="ttl-label">Udløber om 7 dage</span>
+          <select id="ttlSelect" title="Opbevaringsperiode for chat-sandkasser">
+            <option value="session">Kun denne session</option>
+            <option value="24h">24 timer</option>
+            <option value="7d" selected>7 dage</option>
+            <option value="30d">30 dage</option>
+          </select>
+        </div>
+        <button id="paneResetBtn" class="mini-danger-btn" title="Slet alle filer i denne chats sandkasse">Nulstil</button>
+      </div>
+
+      <!-- Hidden multi-file input (ALL extensions allowed) -->
+      <input id="sandboxFileInput" type="file" multiple class="hidden" />
+
+      <div class="pane-scroll">
+        <!-- Section 1: Uploaded files -->
+        <div class="pane-section">
+          <div class="pane-section-head">
+            <span>Uploadede filer <code class="path-tag">/uploads</code></span>
+            <button id="paneUploadBtn" class="pill-btn sm" type="button">+ Upload</button>
+          </div>
+          <div id="uploadDropzone" class="upload-dropzone">
+            Træk filer hertil (.mat, .m, .xlsx, .pdf, .zip, billeder…)
+          </div>
+          <div id="uploadList" class="file-list"></div>
+        </div>
+
+        <!-- Section 2: Outputs & Workspace files -->
+        <div class="pane-section">
+          <div class="pane-section-head">
+            <span>Resultater &amp; filer <code class="path-tag">/outputs</code></span>
+            <button id="downloadAllZipBtn" class="pill-btn sm safe-outline" type="button" title="Download hele /workspace som én ZIP-fil">ZIP alt</button>
+          </div>
+          <div id="outputList" class="file-list"></div>
+          <div class="pane-subhead">Arbejdsfiler (<code>/workspace</code>)</div>
+          <div id="workspaceList" class="file-list"></div>
+        </div>
+      </div>
+
+      <!-- Preview Viewer -->
+      <div class="file-viewer-wrap">
+        <div class="viewer-bar">
+          <span id="viewerPath" class="viewer-path">Vælg en fil</span>
+          <div class="viewer-actions">
+            <button id="copyFileBtn" class="pill-btn sm" disabled>Kopiér</button>
+            <button id="downloadFileBtn" class="pill-btn sm" disabled>Download</button>
+          </div>
+        </div>
+        <div id="fileViewerHost" class="file-viewer-host">
+          <pre id="fileViewer" class="file-viewer"><code>Ingen fil valgt.</code></pre>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,8 @@
+.venv/
+app/.venv/
+app/sandbox_venv/
+app/data/
+models/
+*.gguf
+__pycache__/
+*.pyc
