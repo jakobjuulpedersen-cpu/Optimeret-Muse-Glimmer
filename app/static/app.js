@@ -17,6 +17,7 @@
     stopwatchTimer: null,
     reloading: false,
     profile: "code",
+    serverState: "offline",
     physicalCtx: 16384,
     pendingCtx: 16384,
     activeMaxCtx: 16384,
@@ -971,8 +972,26 @@
     try {
       const s = await api("/api/status");
       const srv = $("statServer");
-      srv.className = `stat-item ${s.server_running ? "ok" : "err"}`;
-      srv.innerHTML = `<span class="dot"></span>${s.server_running ? `Klar (${s.profile})` : "Offline"}`;
+      const sState = s.server_state || (s.server_running ? "running" : "offline");
+      state.serverState = sState;
+      const pwBtn = $("pauseWakeBtn");
+      if (sState === "paused") {
+        srv.className = "stat-item warn";
+        srv.innerHTML = `<span class="dot"></span>Pauset (RAM fri)`;
+        if (pwBtn) { pwBtn.textContent = "Væk model"; pwBtn.title = "Start modellen igen med samme profil og kontekst"; }
+      } else if (sState === "sleeping") {
+        srv.className = "stat-item warn";
+        srv.innerHTML = `<span class="dot"></span>I dvale (RAM fri)`;
+        if (pwBtn) { pwBtn.textContent = "Væk model"; pwBtn.title = "Væk modellen fra automatisk idle-dvale"; }
+      } else if (sState === "running") {
+        srv.className = "stat-item ok";
+        srv.innerHTML = `<span class="dot"></span>Klar (${s.profile})`;
+        if (pwBtn) { pwBtn.textContent = "Pause / Frigør RAM"; pwBtn.title = "Stopper modellen og frigør 10–11 GiB RAM med det samme"; }
+      } else {
+        srv.className = "stat-item err";
+        srv.innerHTML = `<span class="dot"></span>Offline`;
+        if (pwBtn) { pwBtn.textContent = "Start model"; pwBtn.title = "Start modellen"; }
+      }
       state.profile = s.profile || "code";
       state.physicalCtx = s.ctx || 16384;
       if (s.safe_ctx_options) state.safeCtxOptions = s.safe_ctx_options;
@@ -1154,6 +1173,26 @@
     document.documentElement.dataset.theme = next;
     await api("/api/sandbox/settings", { method: "POST", body: JSON.stringify({ theme: next }) });
   });
+  $("pauseWakeBtn").addEventListener("click", async () => {
+    const isDown = state.serverState === "paused" || state.serverState === "sleeping" || state.serverState === "offline";
+    if (isDown) {
+      setReloading(true, state.serverState === "sleeping" ? "Vækker model fra dvale…" : "Vækker model (~18 s)…");
+      try {
+        await api("/api/server/wake", { method: "POST", body: "{}" });
+        toast("Model klar");
+        await refreshStatus();
+      } catch (e) { toast(`Kunne ikke vække model: ${e.message}`, 6000); }
+      finally { setReloading(false); }
+    } else {
+      setReloading(true, "Frigør RAM…");
+      try {
+        await api("/api/server/pause", { method: "POST", body: "{}" });
+        toast("Model pauset — RAM frigivet");
+        await refreshStatus();
+      } catch (e) { toast(`Pause fejlede: ${e.message}`, 6000); }
+      finally { setReloading(false); }
+    }
+  });
   $("profileSelect").addEventListener("change", async (ev) => {
     const prof = ev.target.value;
     setReloading(true, `Skifter server-profil til ${prof}…`);
@@ -1169,5 +1208,10 @@
   bindEmptyChips();
   refreshStatus();
   loadChats();
-  setInterval(refreshStatus, 4000);
+  setInterval(() => {
+    if (!document.hidden) refreshStatus();
+  }, 4000);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) refreshStatus();
+  });
 })();

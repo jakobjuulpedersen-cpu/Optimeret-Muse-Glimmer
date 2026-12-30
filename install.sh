@@ -155,16 +155,32 @@ if [[ ! -f "${MODELS_DIR}/${TGT_OUT}" ]]; then
 fi
 
 DFT_RAW="Muse-Glimmer-1.5-30B-DFlash-Q2_K_smart.gguf"
-DFT_OUT="Muse-Glimmer-1.5-30B-DFlash-Q2_K_smart-b13806.gguf"
+DFT_MID="Muse-Glimmer-1.5-30B-DFlash-Q2_K_smart-b13806.gguf"
+DFT_OUT="Muse-Glimmer-1.5-30B-DFlash-Q2_K_smart-convQ8_0.gguf"
 if [[ ! -f "${MODELS_DIR}/${DFT_OUT}" ]]; then
-  curl -L -C - --retry 5 --fail -o "${MODELS_DIR}/${DFT_RAW}" \
-    "https://huggingface.co/spiritbuun/Muse-Glimmer-1.5-30B-DFlash-GGUF/resolve/main/${DFT_RAW}"
-  NEEDS_RENAME="$("$VENV_PY" -c "import sys; b=open(sys.argv[1],'rb').read(2*1024*1024); print('1' if b'selector.hidden_proj.weight' in b else '0')" "${MODELS_DIR}/${DFT_RAW}")"
-  if [[ "$NEEDS_RENAME" == "1" ]]; then
-    "$VENV_PY" "${TOOLS_DIR}/rename_dflash2_tensors.py" "${MODELS_DIR}/${DFT_RAW}" "${MODELS_DIR}/${DFT_OUT}"
-    rm -f "${MODELS_DIR}/${DFT_RAW}"
+  if [[ ! -f "${MODELS_DIR}/${DFT_MID}" ]]; then
+    curl -L -C - --retry 5 --fail -o "${MODELS_DIR}/${DFT_RAW}" \
+      "https://huggingface.co/spiritbuun/Muse-Glimmer-1.5-30B-DFlash-GGUF/resolve/main/${DFT_RAW}"
+    NEEDS_RENAME="$("$VENV_PY" -c "import sys; b=open(sys.argv[1],'rb').read(2*1024*1024); print('1' if b'selector.hidden_proj.weight' in b else '0')" "${MODELS_DIR}/${DFT_RAW}")"
+    if [[ "$NEEDS_RENAME" == "1" ]]; then
+      "$VENV_PY" "${TOOLS_DIR}/rename_dflash2_tensors.py" "${MODELS_DIR}/${DFT_RAW}" "${MODELS_DIR}/${DFT_MID}"
+      rm -f "${MODELS_DIR}/${DFT_RAW}"
+    else
+      mv "${MODELS_DIR}/${DFT_RAW}" "${MODELS_DIR}/${DFT_MID}"
+    fi
+  fi
+  LIB_DIR="$(dirname "$SERVER_BIN")"
+  LIB_GGML="$(find "$LIB_DIR" -maxdepth 2 -name 'libggml-base.so*' | head -n 1 || true)"
+  if LD_LIBRARY_PATH="${LIB_DIR}:${LD_LIBRARY_PATH:-}" \
+    "$VENV_PY" "${TOOLS_DIR}/requant_dflash_conv_q8.py" \
+      --src "${MODELS_DIR}/${DFT_MID}" \
+      --dst "${MODELS_DIR}/${DFT_OUT}" \
+      ${LIB_GGML:+--libggml "$LIB_GGML"} \
+      --report "${DATA_DIR}/requant_convQ8_0_report.json"; then
+    rm -f "${MODELS_DIR}/${DFT_MID}"
   else
-    mv "${MODELS_DIR}/${DFT_RAW}" "${MODELS_DIR}/${DFT_OUT}"
+    echo "Advarsel: requant_dflash_conv_q8.py fejlede — bruger ${DFT_MID}"
+    DFT_OUT="$DFT_MID"
   fi
 fi
 

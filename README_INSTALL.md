@@ -42,7 +42,7 @@ Muse_Glimmer start
 
 2. **Hvis `doctor` / Windows WDDM giver Radeon 780M for lidt GPU-hukommelse:**
    - På 16 GB bærbare med Windows begrænser visse OEM-BIOS'er Radeon 780M's faste UMA-buffer (fx 512 MB eller 2 GB).
-   - Hvis `install.ps1` ser under `~11 200 MiB` tilgængelig Vulkan-hukommelse, sætter den automatisk sikker startprofil til **`base`** (~9,0 GiB, uden DFlash-2 drafter), så programmet virker med det samme.
+   - Hvis `install.ps1` ser under `~10 600 MiB` tilgængelig Vulkan-hukommelse, sætter den automatisk sikker startprofil til **`base`** (~9,0 GiB, uden DFlash-2 drafter), så programmet virker med det samme.
    - Sådan hæver du GPU-hukommelsen for at låse **`code` (dm=11 + DFlash-2)** op:
      - **AMD Adrenalin Software (nemmest):** *Performance → Tuning → Memory / Variable Graphics Memory (VGM)* (hvis understøttet af din laptop), **eller**
      - **Laptop BIOS/UEFI:** Find *UMA Frame Buffer Size* / *Dedicated GPU Memory* (typisk under *Advanced → Graphics*), og prøv fx **4 GB** eller **8 GB** (undgå >8–10 GB på 16 GB RAM så Windows selv har luft).
@@ -70,6 +70,10 @@ På Linux bruges **`bubblewrap` (`bwrap`)** + isoleret `app/sandbox_venv` + `sys
 | `Muse_Glimmer status` | Viser kørselsstatus, profil, sandkasse og RAM/GPU |
 | `Muse_Glimmer doctor` | Komplet selvtjek af OS, RAM, Vulkan/CUDA, modeller, Docker/`bwrap` og `.wslconfig` |
 | `Muse_Glimmer stop` | Lukker web-app og `llama-server` rent ned |
+
+### Hukommelsesoptimering & Pause/Dvale (v1.2.0)
+- Installerne kører automatisk `tools/requant_dflash_conv_q8.py` (F16 → Q8_0 på DFlash-2 `conv_proj` + `selector_hidden`, SHA-256-verificeret, 0 % tab på target-kvalitet) og starter med `-b 512`, `--ctx-checkpoints 1` (100 % prefix-cache, maks ~325 MiB Host-RAM mod op til 3,69 GiB) og `-otd selector_*=CPU` — samlet **`-834 MiB` GPU/GTT** (`32K` bruger mindre end den gamle `16K`-baseline).
+- **Automatisk dvale (`--sleep-idle-seconds 300`)** frigør `~9,7 GiB` GPU/GTT (`+8,6 GiB` fri RAM) efter 5 min inaktivitet og vækkes kun ved ny besked eller klik på **Væk model** (`GET /props` `is_sleeping`-guard). Knappen **Pause / Frigør RAM** stopper modellen øjeblikkeligt og bevarer chats og sandkasse.
 
 ### Arbejdsmiljøer i Web-UI'et
 - **Chat:** Ren samtale uden værktøjer.

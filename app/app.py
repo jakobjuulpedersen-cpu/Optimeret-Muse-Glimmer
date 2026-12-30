@@ -108,6 +108,8 @@ class AppState:
         if mode in self._tools_tok_cache:
             return self._tools_tok_cache[mode]
         raw = json.dumps(schemas, ensure_ascii=False)
+        if _sm.is_server_paused() or _sm.llama_is_sleeping(self.llama_port, timeout_s=0.5):
+            return _cp.fallback_estimate_tokens(raw)
         cnt, exact = _cp.count_text_tokens(raw, self.llama_port)
         if exact:
             self._tools_tok_cache[mode] = cnt
@@ -136,6 +138,8 @@ class AppState:
         }
 
     def chat_context_usage(self, chat: dict[str, Any], *, use_server: bool = True) -> dict[str, Any]:
+        if use_server and (_sm.is_server_paused() or _sm.llama_is_sleeping(self.llama_port, timeout_s=0.5)):
+            use_server = False
         mode = chat["mode"]
         uploads = self.sandboxes.get(chat["id"]).list_categorized()["uploads"] if mode == "sandbox" else None
         sys_p = _te.system_prompt_for_mode(
@@ -502,6 +506,37 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(data)
 
+        def _send_file_stream(
+            self,
+            code: int,
+            file_path: pathlib.Path,
+            content_type: str,
+            extra_headers: dict[str, str] | None = None,
+            *,
+            unlink_after: bool = False,
+            chunk_size: int = 1024 * 1024,
+        ) -> None:
+            try:
+                size = file_path.stat().st_size
+                self.send_response(code)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(size))
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Connection", "close")
+                if extra_headers:
+                    for k, v in extra_headers.items():
+                        self.send_header(k, v)
+                self.end_headers()
+                with open(file_path, "rb") as fp:
+                    while True:
+                        chunk = fp.read(chunk_size)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+            finally:
+                if unlink_after:
+                    file_path.unlink(missing_ok=True)
+
         def _read_json(self) -> dict[str, Any]:
             length = int(self.headers.get("Content-Length", "0") or 0)
             if length <= 0 or length > 8 * 1024 * 1024:
@@ -582,10 +617,19 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                 cfg = _sm.read_config()
                 rt = _sm.read_runtime()
                 tel = _sm.get_telemetry()
+                paused = _sm.is_server_paused()
+                props = None if paused else _sm.llama_props(app.llama_port, timeout_s=0.6)
+                running = props is not None
+                sleeping = bool(props and props.get("is_sleeping") is True)
+                srv_state = "paused" if paused else ("sleeping" if sleeping else ("running" if running else "offline"))
                 self._send_json(
                     200,
                     {
-                        "server_running": _sm.llama_health(app.llama_port, timeout_s=0.6),
+                        "server_running": running,
+                        "server_sleeping": sleeping,
+                        "server_paused": paused,
+                        "server_state": srv_state,
+                        "sleep_idle_seconds": _sm.SLEEP_IDLE_SECONDS,
                         "profile": st.get("profile", cfg["profile"]),
                         "dm": st.get("dm", 11),
                         "ctx": st.get("ctx", cfg["ctx"]),
@@ -636,20 +680,20 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                         dl = qs.get("download", ["0"])[0] == "1"
                         raw_mode = qs.get("raw", ["0"])[0] == "1"
                         if dl:
-                            data, fname, _ctype = sb.read_binary_confined(rel)
-                            self._send_bytes(
-                                200, data, "application/octet-stream",
+                            target, fname, _ctype = sb.resolve_binary_confined(rel)
+                            self._send_file_stream(
+                                200, target, "application/octet-stream",
                                 {"Content-Disposition": f'attachment; filename="{fname}"', "Cache-Control": "no-store"},
                             )
                             return
                         if raw_mode:
-                            data, fname, _ctype = sb.read_binary_confined(rel)
+                            target, fname, _ctype = sb.resolve_binary_confined(rel)
                             ext = pathlib.Path(fname).suffix.lower()
                             mime = _IMAGE_MIME_MAP.get(ext, "application/octet-stream")
                             hdrs = {"Cache-Control": "no-store"}
                             if ext == ".svg":
                                 hdrs["Content-Security-Policy"] = "default-src 'none'; sandbox"
-                            self._send_bytes(200, data, mime, hdrs)
+                            self._send_file_stream(200, target, mime, hdrs)
                             return
                         info = sb.read_file(rel, max_bytes=256 * 1024)
                         if info.get("is_csv") and not info.get("binary"):
@@ -662,10 +706,11 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                         scope = qs.get("scope", ["all"])[0]
                         if scope not in ("outputs", "all"):
                             scope = "all"
-                        data, fname = sb.build_zip_bytes(scope=scope)
-                        self._send_bytes(
-                            200, data, "application/zip",
+                        tmp_zip, fname = sb.build_zip_to_temp(scope=scope)
+                        self._send_file_stream(
+                            200, tmp_zip, "application/zip",
                             {"Content-Disposition": f'attachment; filename="{fname}"', "Cache-Control": "no-store"},
+                            unlink_after=True,
                         )
                         return
                 except FileNotFoundError as e:
@@ -798,6 +843,40 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                         "theme": app.db.get_setting("theme", "dark"),
                     },
                 )
+                return
+
+            if path == "/api/server/pause":
+                if not app.profile_lock.acquire(blocking=False):
+                    self._send_json(409, {"error": "Server transition already in progress"})
+                    return
+                try:
+                    app.cancel_active_stream()
+                    st = _sm.pause_llama_server()
+                    self._send_json(200, {"ok": True, "state": st, "server_state": "paused", "telemetry": _sm.get_telemetry()})
+                except Exception as e:
+                    self._send_json(500, {"error": str(e)})
+                finally:
+                    app.profile_lock.release()
+                return
+
+            if path == "/api/server/wake":
+                if not app.profile_lock.acquire(blocking=False):
+                    self._send_json(409, {"error": "Server transition already in progress"})
+                    return
+                try:
+                    if _sm.is_server_paused() or not _sm.llama_health(app.llama_port, timeout_s=0.6):
+                        st = _sm.wake_llama_server()
+                        app._tools_tok_cache.clear()
+                        self._send_json(200, {"ok": True, "state": st, "server_state": "running", "telemetry": _sm.get_telemetry()})
+                    else:
+                        if _sm.llama_is_sleeping(app.llama_port, timeout_s=0.6):
+                            # Explicitly wake sleeping llama-server on user request.
+                            _cp.count_text_tokens(" ", app.llama_port, timeout_s=90.0, allow_wake=True)
+                        self._send_json(200, {"ok": True, "state": _sm.read_state(), "server_state": "running", "telemetry": _sm.get_telemetry()})
+                except Exception as e:
+                    self._send_json(500, {"error": str(e)})
+                finally:
+                    app.profile_lock.release()
                 return
 
             if path == "/api/server/profile":
@@ -984,12 +1063,12 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
             if length < 0 or length > max_req:
                 self._send_json(413, {"error": f"Upload exceeds {_sb.MAX_UPLOAD_BYTES // (1024 * 1024)} MiB limit"})
                 return
-            raw_body = self.rfile.read(length) if length > 0 else b""
             ctype = self.headers.get("Content-Type") or "application/octet-stream"
             sb = app.sandboxes.get(cid)
             uploaded: list[dict[str, Any]] = []
             try:
                 if ctype.lower().startswith("multipart/form-data"):
+                    raw_body = self.rfile.read(length) if length > 0 else b""
                     items = _parse_multipart_files(ctype, raw_body)
                     if not items:
                         self._send_json(400, {"error": "No files found in multipart upload"})
@@ -999,7 +1078,7 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                 else:
                     raw_name = qs.get("filename", [""])[0] or self.headers.get("X-Filename", "")
                     fname = urllib.parse.unquote(raw_name).strip() or "uploaded_file"
-                    uploaded.append(sb.upload_file(fname, raw_body))
+                    uploaded.append(sb.upload_file_stream(fname, self.rfile, length))
                 app.db.set_sandbox_expired_note(cid, "")
             except ValueError as e:
                 self._send_json(400, {"error": str(e)})
@@ -1163,6 +1242,17 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
 
             try:
                 emit("meta", {"chat_id": chat_id, "title": chat["title"], "mode": mode, "turn_id": turn_id})
+
+                # Auto-wake server cleanly ONLY on explicit user message / /compact (never from polling).
+                if _sm.is_server_paused() or not _sm.llama_health(app.llama_port, timeout_s=0.6):
+                    set_phase("waking", "Vækker model (~18 s)…")
+                    with app.profile_lock:
+                        if _sm.is_server_paused() or not _sm.llama_health(app.llama_port, timeout_s=0.6):
+                            _sm.wake_llama_server()
+                            app._tools_tok_cache.clear()
+                elif _sm.llama_is_sleeping(app.llama_port, timeout_s=0.6):
+                    set_phase("waking", "Vækker model fra dvale…")
+                    _cp.count_text_tokens(" ", app.llama_port, timeout_s=90.0, allow_wake=True)
 
                 if is_compact_cmd:
                     custom = user_text[len("/compact") :].strip()

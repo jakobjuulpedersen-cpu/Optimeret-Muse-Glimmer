@@ -1200,13 +1200,58 @@ index 18d521e..7c51b63 100644
      string_to_spv("gated_delta_net_f32", "gated_delta_net_cm2.comp", base_dict, true, false, true);
      string_to_spv("gated_delta_net_f32", "gated_delta_net_cm2.comp", merge_maps(base_dict, {{"GDN_REPLAY", "1"}}), true, false, true, false, "_rep");
      for (bool replay : {false, true}) {
-
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 0cab799..7df5c66 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -380,7 +380,7 @@ llama_context::llama_context(
+ 
+     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
+ 
+-    cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
++    cparams.n_outputs_max = params.n_outputs_max == 0 || (llama_model_has_encoder(&model) && model.arch != LLM_ARCH_DFLASH) ? cparams.n_batch : params.n_outputs_max;
+     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
+             cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
+ 
+@@ -1269,11 +1269,12 @@ void llama_context::sched_reserve() {
+     int n_inputs_tg        = -1;
+     int n_input_tensors_tg = -1;
+ 
+-    const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
++    const uint32_t n_tokens_pp  = model.arch == LLM_ARCH_DFLASH ? std::min(n_tokens, cparams.n_outputs_max) : n_tokens;
++    const uint32_t n_outputs_pp = std::min(n_tokens_pp, cparams.n_outputs_max);
+ 
+     // reserve pp (prompt processing) graph first so that buffers are only allocated once
+     {
+-        auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(),
++        auto * gf = graph_reserve(n_tokens_pp, n_seqs, n_outputs_pp, mctx.get(),
+                 model.no_alloc(), model.no_alloc() ? backend_buf_exp_size.data() : nullptr);
+         if (!gf) {
+             if (cparams.pipeline_parallel) {
+@@ -1284,7 +1285,7 @@ void llama_context::sched_reserve() {
+                     /*.parallel   =*/ false,
+                     /*.op_offload =*/ cparams.op_offload,
+                 });
+-                gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
++                gf = graph_reserve(n_tokens_pp, n_seqs, n_outputs_pp, mctx.get());
+             }
+             if (!gf) {
+                 throw std::runtime_error("failed to allocate compute pp buffers");
+@@ -1346,7 +1347,7 @@ void llama_context::sched_reserve() {
+                 gf = graph_reserve(n_tokens, 1,      n_outputs_pp, mctx.get(), model.no_alloc());
+                 break;
+             default:
+-                gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), model.no_alloc());
++                gf = graph_reserve(n_tokens_pp, n_seqs, n_outputs_pp, mctx.get(), model.no_alloc());
+         };
+ 
+         if (!gf) {
 diff --git a/ggml/src/ggml-vulkan/ggml-vk-soa.h b/ggml/src/ggml-vulkan/ggml-vk-soa.h
 new file mode 100644
-index 0000000..881caa1
+index 0000000..ea6ecd1
 --- /dev/null
 +++ b/ggml/src/ggml-vulkan/ggml-vk-soa.h
-@@ -0,0 +1,485 @@
+@@ -0,0 +1,486 @@
 +#pragma once
 +
 +#include <algorithm>
@@ -1270,10 +1315,11 @@ index 0000000..881caa1
 +    if (!ggml_is_contiguous(tensor)) {
 +        return false;
 +    }
-+    // Never repack embedding tables used by GET_ROWS.
++    // Never repack embedding or DFlash-2 selector tables used by GET_ROWS.
 +    if (tensor->name[0] != '\0') {
 +        if (std::strstr(tensor->name, "embd") != nullptr ||
-+            std::strstr(tensor->name, "embed_tokens") != nullptr) {
++            std::strstr(tensor->name, "embed_tokens") != nullptr ||
++            std::strstr(tensor->name, "selector_") != nullptr) {
 +            return false;
 +        }
 +    }
@@ -1692,7 +1738,6 @@ index 0000000..881caa1
 +        }
 +    }
 +}
-
 diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mmq_soa.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mmq_soa.comp
 new file mode 100644
 index 0000000..11fba12
@@ -2325,7 +2370,6 @@ index 0000000..11fba12
 +        }
 +    }
 +}
-
 diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mmv_soa.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mmv_soa.comp
 new file mode 100644
 index 0000000..e00fc74

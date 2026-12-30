@@ -6,8 +6,11 @@ import json
 import re
 import threading
 import time
+import urllib.error
 import urllib.request
 from typing import Any, Callable
+
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 SUMMARY_SYSTEM_PROMPT = (
     "Du er en skarp, teknisk opsummeringsmotor til en lokal kode- og arbejdsassistent. "
@@ -41,9 +44,28 @@ def fallback_estimate_tokens(text: str) -> int:
     return max(1, (len(text) + 2) // 3)
 
 
-def count_text_tokens(text: str, llama_port: int, timeout_s: float = 2.5) -> tuple[int, bool]:
+def server_is_sleeping_or_down(llama_port: int, timeout_s: float = 0.6) -> bool:
+    """Checks GET /props (bypass_sleep=true). Never wakes a sleeping server."""
+    try:
+        with _NO_PROXY_OPENER.open(f"http://127.0.0.1:{llama_port}/props", timeout=timeout_s) as resp:
+            if resp.status == 200:
+                data = json.loads(resp.read().decode("utf-8"))
+                return bool(data.get("is_sleeping") is True)
+            return False
+    except urllib.error.HTTPError as e:
+        # 404/405 (e.g. minimal mock server without /props) -> assume awake.
+        return e.code >= 500
+    except Exception:
+        return True
+
+
+def count_text_tokens(
+    text: str, llama_port: int, timeout_s: float = 2.5, *, allow_wake: bool = False
+) -> tuple[int, bool]:
     if not text:
         return 0, True
+    if not allow_wake and server_is_sleeping_or_down(llama_port, timeout_s=min(0.6, timeout_s)):
+        return fallback_estimate_tokens(text), False
     try:
         req = urllib.request.Request(
             f"http://127.0.0.1:{llama_port}/tokenize",
@@ -51,7 +73,7 @@ def count_text_tokens(text: str, llama_port: int, timeout_s: float = 2.5) -> tup
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        with _NO_PROXY_OPENER.open(req, timeout=timeout_s) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             toks = data.get("tokens")
             if isinstance(toks, list):

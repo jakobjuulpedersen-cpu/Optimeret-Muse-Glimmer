@@ -12,6 +12,7 @@ import re
 import shutil
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -456,17 +457,40 @@ class ChatSandbox:
         return _dir_size(self.workspace_dir)
 
     def upload_file(self, filename: str, data: bytes) -> dict[str, Any]:
+        return self.upload_file_stream(filename, io.BytesIO(data), len(data))
+
+    def upload_file_stream(self, filename: str, src: Any, length: int, chunk_size: int = 1024 * 1024) -> dict[str, Any]:
         self.ensure_dirs()
         self.touch()
-        if len(data) > MAX_UPLOAD_BYTES:
+        if length < 0 or length > MAX_UPLOAD_BYTES:
             raise ValueError(f"File exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MiB upload limit")
-        if _dir_size(self.workspace_dir) + len(data) > MAX_WORKSPACE_BYTES:
+        cur_used = _dir_size(self.workspace_dir)
+        if cur_used + length > MAX_WORKSPACE_BYTES:
             raise ValueError(f"Sandbox quota exceeded ({MAX_WORKSPACE_BYTES // (1024 * 1024)} MiB)")
         safe = sanitize_filename(filename)
         dest = _resolve_confined(self.workspace_dir, f"uploads/{safe}", allow_new=True)
         if dest.is_symlink():
             raise ValueError("Refusing to overwrite symlink")
-        dest.write_bytes(data)
+        tmp = dest.parent / f".upload.{uuid.uuid4().hex}.tmp"
+        written = 0
+        rem = length
+        try:
+            with open(tmp, "wb") as fout:
+                while rem > 0:
+                    chunk = src.read(min(rem, chunk_size))
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > MAX_UPLOAD_BYTES:
+                        raise ValueError(f"File exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MiB upload limit")
+                    if cur_used + written > MAX_WORKSPACE_BYTES:
+                        raise ValueError(f"Sandbox quota exceeded ({MAX_WORKSPACE_BYTES // (1024 * 1024)} MiB)")
+                    fout.write(chunk)
+                    rem -= len(chunk)
+            os.replace(tmp, dest)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
         info = _file_info(dest, pathlib.Path(os.path.realpath(self.workspace_dir)))
         info["sandbox_path"] = f"/workspace/{info['path']}"
         return info
@@ -550,17 +574,30 @@ class ChatSandbox:
         info["member_count"] = len(members)
         return info
 
-    def build_zip_bytes(self, scope: str = "all") -> tuple[bytes, str]:
+    def build_zip_to_temp(self, scope: str = "all") -> tuple[pathlib.Path, str]:
         self.ensure_dirs()
         self.touch()
         ws_real = pathlib.Path(os.path.realpath(self.workspace_dir))
         members = self._collect_zip_members(ws_real, scope=scope)
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for fp, arcname in members:
-                zf.write(fp, arcname)
+        fd, tmp_name = tempfile.mkstemp(prefix="muse_dl_", suffix=".zip")
+        os.close(fd)
+        tmp_path = pathlib.Path(tmp_name)
+        try:
+            with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for fp, arcname in members:
+                    zf.write(fp, arcname)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
         fname = f"muse_{self.chat_id[:8]}_{'outputs' if scope == 'outputs' else 'workspace'}.zip"
-        return buf.getvalue(), fname
+        return tmp_path, fname
+
+    def build_zip_bytes(self, scope: str = "all") -> tuple[bytes, str]:
+        tmp_path, fname = self.build_zip_to_temp(scope=scope)
+        try:
+            return tmp_path.read_bytes(), fname
+        finally:
+            tmp_path.unlink(missing_ok=True)
 
     def _collect_zip_members(
         self,
@@ -605,7 +642,7 @@ class ChatSandbox:
                 members.append((fp_real, rel))
         return members
 
-    def read_binary_confined(self, rel_path: str) -> tuple[bytes, str, str]:
+    def resolve_binary_confined(self, rel_path: str) -> tuple[pathlib.Path, str, str]:
         self.ensure_dirs()
         root_real = pathlib.Path(os.path.realpath(self.workspace_dir))
         raw = (rel_path or "").strip()
@@ -626,7 +663,11 @@ class ChatSandbox:
         if target.is_symlink() or not target.is_file():
             raise FileNotFoundError(f"File not found: {rel_path}")
         ctype = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
-        return target.read_bytes(), sanitize_filename(target.name), ctype
+        return target, sanitize_filename(target.name), ctype
+
+    def read_binary_confined(self, rel_path: str) -> tuple[bytes, str, str]:
+        target, fname, ctype = self.resolve_binary_confined(rel_path)
+        return target.read_bytes(), fname, ctype
 
     def list_dir(self, rel_path: str = ".") -> dict[str, Any]:
         self.ensure_dirs(); self.touch()
@@ -788,6 +829,8 @@ class ChatSandbox:
             "--setenv", "NUMEXPR_NUM_THREADS", "1",
             "--setenv", "MPLBACKEND", "Agg",
             "--setenv", "MPLCONFIGDIR", "/tmp/mplconfig",
+            "--setenv", "PYTHONDONTWRITEBYTECODE", "1",
+            "--setenv", "MALLOC_ARENA_MAX", "1",
             "--chdir", "/workspace",
         ]
 
@@ -840,6 +883,14 @@ class ChatSandbox:
         else:
             full_cmd = bwrap_cmd
 
+        def _sandbox_preexec() -> None:
+            os.setsid()
+            try:
+                with open("/proc/self/oom_score_adj", "w", encoding="utf-8") as _of:
+                    _of.write("900")
+            except OSError:
+                pass
+
         proc = subprocess.Popen(
             full_cmd,
             stdin=subprocess.DEVNULL,
@@ -847,7 +898,7 @@ class ChatSandbox:
             stderr=subprocess.PIPE,
             text=True,
             errors="replace",
-            preexec_fn=os.setsid,
+            preexec_fn=_sandbox_preexec,
         )
         with self._lock:
             self._active_procs.add(proc)

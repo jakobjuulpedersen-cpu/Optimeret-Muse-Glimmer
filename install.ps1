@@ -320,26 +320,41 @@ if (Test-Path $targetOutPath) {
 }
 
 $draftRawName = "Muse-Glimmer-1.5-30B-DFlash-Q2_K_smart.gguf"
-$draftOutName = "Muse-Glimmer-1.5-30B-DFlash-Q2_K_smart-b13806.gguf"
+$draftMidName = "Muse-Glimmer-1.5-30B-DFlash-Q2_K_smart-b13806.gguf"
+$draftOutName = "Muse-Glimmer-1.5-30B-DFlash-Q2_K_smart-convQ8_0.gguf"
 $draftUrl     = "https://huggingface.co/spiritbuun/Muse-Glimmer-1.5-30B-DFlash-GGUF/resolve/main/$draftRawName"
 $draftRawPath = Join-Path $ModelsDir $draftRawName
+$draftMidPath = Join-Path $ModelsDir $draftMidName
 $draftOutPath = Join-Path $ModelsDir $draftOutName
 
 if (Test-Path $draftOutPath) {
     Write-Ok "DFlash-2 draft-model findes allerede: $draftOutName"
 } else {
-    Write-Host "    Henter DFlash-2 drafter ($draftRawName)..."
-    Download-Resumable $draftUrl $draftRawPath
-    $needsRename = & $venvPy -c "import sys; b=open(sys.argv[1],'rb').read(2*1024*1024); print('1' if b'selector.hidden_proj.weight' in b else '0')" $draftRawPath
-    if ($needsRename.Trim() -eq "1") {
-        Write-Host "    Omdoeber DFlash-2 tensor-navne tabsfrit til b13806 (SHA-256-verificeret)..."
-        & $venvPy (Join-Path $ToolsDir "rename_dflash2_tensors.py") $draftRawPath $draftOutPath
-        if ($LASTEXITCODE -ne 0) { throw "rename_dflash2_tensors.py fejlede." }
-        Remove-Item $draftRawPath -Force -ErrorAction SilentlyContinue
-    } else {
-        Move-Item -Path $draftRawPath -Destination $draftOutPath -Force
+    if (-not (Test-Path $draftMidPath)) {
+        Write-Host "    Henter DFlash-2 drafter ($draftRawName)..."
+        Download-Resumable $draftUrl $draftRawPath
+        $needsRename = & $venvPy -c "import sys; b=open(sys.argv[1],'rb').read(2*1024*1024); print('1' if b'selector.hidden_proj.weight' in b else '0')" $draftRawPath
+        if ($needsRename.Trim() -eq "1") {
+            Write-Host "    Omdoeber DFlash-2 tensor-navne tabsfrit til b13806 (SHA-256-verificeret)..."
+            & $venvPy (Join-Path $ToolsDir "rename_dflash2_tensors.py") $draftRawPath $draftMidPath
+            if ($LASTEXITCODE -ne 0) { throw "rename_dflash2_tensors.py fejlede." }
+            Remove-Item $draftRawPath -Force -ErrorAction SilentlyContinue
+        } else {
+            Move-Item -Path $draftRawPath -Destination $draftMidPath -Force
+        }
     }
-    Write-Ok "DFlash-2 drafter klar: $draftOutName"
+    Write-Host "    Re-kvantiserer DFlash-2 conv_proj + selector_hidden (F16 -> Q8_0, -101 MiB GTT, SHA-256-verificeret)..."
+    $ggmlDll = Join-Path $LlamaDir "ggml-base.dll"
+    $convRep = Join-Path $DataDir "requant_convQ8_0_report.json"
+    New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
+    & $venvPy (Join-Path $ToolsDir "requant_dflash_conv_q8.py") --src $draftMidPath --dst $draftOutPath --libggml $ggmlDll --report $convRep
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warn "requant_dflash_conv_q8.py fejlede (exit $LASTEXITCODE) — falder tilbage til $draftMidName"
+        $draftOutPath = $draftMidPath
+    } else {
+        Remove-Item $draftMidPath -Force -ErrorAction SilentlyContinue
+    }
+    Write-Ok "DFlash-2 drafter klar: $(Split-Path $draftOutPath -Leaf)"
 }
 
 # ==============================================================================
@@ -359,9 +374,9 @@ if ($devOut -match '(\d+)\s*MiB,\s*(\d+)\s*MiB free') {
 $defaultProfile = "code"
 $defaultCtx = if ($totalRamGb -le 20) { 8192 } else { 16384 }
 
-if ($totalRamGb -le 20 -and $maxGpuMiB -gt 0 -and $maxGpuMiB -lt 11200) {
+if ($totalRamGb -le 20 -and $maxGpuMiB -gt 0 -and $maxGpuMiB -lt 10600) {
     $defaultProfile = "base"
-    Write-Warn "Windows WDDM rapporterer kun $maxGpuMiB MiB GPU-hukommelse (under ~11 200 MiB kraevet til code + DFlash-2)."
+    Write-Warn "Windows WDDM rapporterer kun $maxGpuMiB MiB GPU-hukommelse (under ~10 600 MiB kraevet til code + DFlash-2 convQ8_0)."
     Write-Warn "Saetter sikker startprofil til 'base' (~9,0 GiB). Se README_INSTALL.md for guide til AMD Adrenalin VGM / BIOS UMA."
 } else {
     Write-Ok "Valgt startprofil: $defaultProfile, ctx=$defaultCtx"

@@ -343,6 +343,7 @@ select { background: var(--bg-soft); color: var(--text); border: 1px solid var(-
 .stat-item { display: inline-flex; align-items: center; gap: 5px; }
 .stat-item .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--text-muted); }
 .stat-item.ok .dot { background: var(--safe); }
+.stat-item.warn .dot { background: #d9a441; }
 .stat-item.err .dot { background: var(--danger); }
 .stat-env.safe { color: var(--safe); }
 .stat-env.danger { color: var(--danger); }

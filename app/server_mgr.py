@@ -31,6 +31,9 @@ DEFAULT_PROFILE = "code"
 DEFAULT_CTX_LINUX = 16384
 DEFAULT_CTX_WINDOWS_16G = 8192
 DEFAULT_SANDBOX_TTL = "7d"
+SLEEP_IDLE_SECONDS = 300
+
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 SANDBOX_TTL_OPTIONS: dict[str, int] = {
     "session": 0,
@@ -52,15 +55,17 @@ SAFE_CTX_OPTIONS: dict[str, list[int]] = {
     "base": [4096, 8192, 16384, 32768, 65536],
 }
 
+# Updated after Tier 1A (C++ fix, -b 512, cp=1, -otd selector_*=CPU, convQ8_0) measurements on 16 GiB RDNA3.
+# code/free 16K and 32K directly measured (G: 10640 / 2918 MiB, H: 10839 / 2537 MiB); 4K/8K extrapolated cleanly.
 CTX_RAM_EST_MIB: dict[str, dict[str, int]] = {
-    "code": {"4096": 11076, "8192": 11221, "16384": 11382, "32768": 11615},
-    "free": {"4096": 11038, "8192": 11200, "16384": 11365, "32768": 11595},
+    "code": {"4096": 10330, "8192": 10485, "16384": 10640, "32768": 10839},
+    "free": {"4096": 10310, "8192": 10465, "16384": 10620, "32768": 10820},
     "base": {"4096": 9027, "8192": 9140, "16384": 9300, "32768": 9540, "65536": 10019},
 }
 
 CTX_FREE_EST_MIB: dict[str, dict[str, int]] = {
-    "code": {"4096": 2258, "8192": 1921, "16384": 1879, "32768": 1613},
-    "free": {"4096": 2276, "8192": 1950, "16384": 1900, "32768": 1630},
+    "code": {"4096": 3220, "8192": 3070, "16384": 2918, "32768": 2537},
+    "free": {"4096": 3240, "8192": 3090, "16384": 2940, "32768": 2560},
     "base": {"4096": 4463, "8192": 4250, "16384": 4050, "32768": 3803, "65536": 3292},
 }
 
@@ -117,6 +122,7 @@ def _default_target_model() -> pathlib.Path:
 
 def _default_draft_model() -> pathlib.Path:
     for name in (
+        "Muse-Glimmer-1.5-30B-DFlash-Q2_K_smart-convQ8_0.gguf",
         "Muse-Glimmer-1.5-30B-DFlash-Q2_K_smart-b13806.gguf",
         "Muse-Glimmer-1.5-30B-DFlash-Q2_K_smart.gguf",
     ):
@@ -458,10 +464,54 @@ def get_telemetry() -> dict[str, Any]:
 
 def llama_health(port: int, timeout_s: float = 1.5) -> bool:
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=timeout_s) as resp:
+        with _NO_PROXY_OPENER.open(f"http://127.0.0.1:{port}/health", timeout=timeout_s) as resp:
             return resp.status == 200
     except Exception:
         return False
+
+
+def llama_props(port: int, timeout_s: float = 1.0) -> dict[str, Any] | None:
+    """GET /props (bypass_sleep=true in llama-server — safe to poll without waking!)."""
+    try:
+        with _NO_PROXY_OPENER.open(f"http://127.0.0.1:{port}/props", timeout=timeout_s) as resp:
+            if resp.status == 200:
+                return json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        pass
+    return None
+
+
+def llama_is_sleeping(port: int, timeout_s: float = 1.0) -> bool:
+    props = llama_props(port, timeout_s=timeout_s)
+    return bool(props and props.get("is_sleeping") is True)
+
+
+def is_server_paused() -> bool:
+    return bool(read_state().get("paused"))
+
+
+def pause_llama_server(wait_s: float = 10.0) -> dict[str, Any]:
+    """Cleanly stops llama-server to immediately free 100% of VRAM+GTT+RSS while keeping state for Wake."""
+    stop_pid_file(SERVER_PID_FILE, wait_s=wait_s)
+    state = read_state()
+    state["paused"] = True
+    state["llama_pid"] = None
+    write_state(state)
+    return state
+
+
+def wake_llama_server(wait_ready_s: float = 120.0) -> dict[str, Any]:
+    """Restarts llama-server using the saved profile/ctx/port from state.json (or config.json defaults)."""
+    st = read_state()
+    cfg = read_config()
+    profile = str(st.get("profile") or cfg.get("profile") or DEFAULT_PROFILE)
+    if profile not in PROFILES:
+        profile = DEFAULT_PROFILE
+    ctx = int(st.get("ctx") or cfg.get("ctx") or DEFAULT_CTX_LINUX)
+    if ctx not in SAFE_CTX_OPTIONS[profile]:
+        ctx = SAFE_CTX_OPTIONS[profile][0]
+    llama_port = int(st.get("llama_port") or 18080)
+    return start_llama_server(profile, llama_port, ctx, wait_ready_s=wait_ready_s, persist_config=False)
 
 
 def stop_pid_file(path: pathlib.Path, wait_s: float = 8.0) -> bool:
@@ -526,6 +576,12 @@ def build_llama_env(runtime: dict[str, Any] | None = None) -> dict[str, str]:
     else:
         env.pop("GGML_VK_SOA_REPACK", None)
         env.pop("GGML_VK_SOA_MMV_MAX_N", None)
+    if is_linux():
+        env.setdefault("MALLOC_ARENA_MAX", "2")
+        env.setdefault("MALLOC_TRIM_THRESHOLD_", "131072")
+        radeon_icd = "/usr/share/vulkan/icd.d/radeon_icd.x86_64.json"
+        if rt.get("backend", "vulkan") == "vulkan" and rt.get("is_custom_rdna3_soa") and os.path.exists(radeon_icd):
+            env.setdefault("VK_DRIVER_FILES", radeon_icd)
     return env
 
 
@@ -540,8 +596,18 @@ def build_llama_cmd(profile: str, llama_port: int, ctx: int, runtime: dict[str, 
         "-a", "muse-glimmer-1.5-30b",
         "-ngl", str(ngl),
         "-c", str(ctx),
+        "-b", "512",
         "-np", "1",
+        "--ctx-checkpoints", "1",
         "--cache-ram", "0",
+        "--no-cache-idle-slots",
+        "--no-reasoning-preserve",
+        "--no-warmup",
+        "--no-slots",
+        "--threads-http", "2",
+        "--poll", "0",
+        "--prio", "-1",
+        "--sleep-idle-seconds", str(SLEEP_IDLE_SECONDS),
         "-ctk", "f16",
         "-ctv", "f16",
         "-fa", "1",
@@ -559,11 +625,20 @@ def build_llama_cmd(profile: str, llama_port: int, ctx: int, runtime: dict[str, 
             "-ctkd", "f16",
             "-ctvd", "f16",
             "--spec-draft-n-max", str(p_cfg["dm"]),
+            "--override-tensor-draft",
+            "selector_predecessor.weight=CPU,selector_successor.weight=CPU",
         ]
     return cmd
 
 
-def spawn_detached(cmd: list[str], log_path: pathlib.Path, *, env: dict[str, str] | None = None, cwd: str | None = None) -> subprocess.Popen[Any]:
+def spawn_detached(
+    cmd: list[str],
+    log_path: pathlib.Path,
+    *,
+    env: dict[str, str] | None = None,
+    cwd: str | None = None,
+    oom_score_adj: int | None = None,
+) -> subprocess.Popen[Any]:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_f = open(log_path, "a", encoding="utf-8")
     kwargs: dict[str, Any] = {
@@ -576,6 +651,18 @@ def spawn_detached(cmd: list[str], log_path: pathlib.Path, *, env: dict[str, str
     if is_windows():
         flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
         kwargs["creationflags"] = flags
+    elif oom_score_adj is not None:
+        adj_str = str(int(oom_score_adj))
+
+        def _preexec() -> None:
+            os.setsid()
+            try:
+                with open("/proc/self/oom_score_adj", "w", encoding="utf-8") as _of:
+                    _of.write(adj_str)
+            except OSError:
+                pass
+
+        kwargs["preexec_fn"] = _preexec
     else:
         kwargs["start_new_session"] = True
     try:
@@ -615,7 +702,7 @@ def start_llama_server(
     with open(SERVER_LOG_FILE, "a", encoding="utf-8") as lf:
         lf.write(f"\n=== START profile={profile} dm={p_cfg['dm']} ctx={ctx} port={llama_port} soa={rt.get('is_custom_rdna3_soa')} ===\n")
 
-    proc = spawn_detached(cmd, SERVER_LOG_FILE, env=env, cwd=str(srv_bin.parent))
+    proc = spawn_detached(cmd, SERVER_LOG_FILE, env=env, cwd=str(srv_bin.parent), oom_score_adj=600)
     SERVER_PID_FILE.write_text(str(proc.pid), encoding="utf-8")
 
     deadline = time.monotonic() + wait_ready_s
@@ -634,6 +721,7 @@ def start_llama_server(
                     "llama_pid": proc.pid,
                     "backend": rt.get("backend", "vulkan"),
                     "is_custom_rdna3_soa": bool(rt.get("is_custom_rdna3_soa")),
+                    "paused": False,
                 }
             )
             write_state(state)
