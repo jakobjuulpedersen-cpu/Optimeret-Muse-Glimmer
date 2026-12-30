@@ -7,8 +7,9 @@ import re
 import uuid
 from typing import Any
 
-# Lowered from 0.22 -> 0.13 (Fase 6 Del 1) so giant tool logs never eat the context window.
-MAX_TOOL_OUTPUT_FRAC = 0.13
+# Hard-capped at 3200 chars (~1000 tok) so giant ls/help/cat outputs never chew the 16K window;
+# full output is preserved in /workspace/.muse_tmp/ in Sandbox mode.
+MAX_TOOL_OUTPUT_FRAC = 0.10
 
 READ_ONLY_TOOLS = {"list_dir", "read_file", "search_files"}
 MUTATING_TOOLS = {"write_file", "apply_patch", "run_command", "export_file", "create_zip"}
@@ -30,8 +31,8 @@ def truncate_tool_output(
     env: str = "sandbox",
     backend: Any = None,
 ) -> dict[str, Any]:
-    """Head+tail truncation for oversized tool outputs (~13% of active max_context_tokens)."""
-    max_chars = max(900, int(max_context_tokens * MAX_TOOL_OUTPUT_FRAC * 3))
+    """Head+tail truncation for oversized tool outputs (<= ~10% of active ctx, capped at 3200 chars)."""
+    max_chars = min(3200, max(900, int(max_context_tokens * MAX_TOOL_OUTPUT_FRAC * 3)))
     serialized = json.dumps(result, ensure_ascii=False)
     if len(serialized) <= max_chars:
         return result

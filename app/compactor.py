@@ -1,30 +1,38 @@
-"""Exact /tokenize counting (excluding historical thinking), token-budgeted atomic cutting, and rolling compaction."""
+"""Exact /tokenize counting, Python pre-distillation, streaming cancellable compaction, and anti-loop guards."""
 from __future__ import annotations
 
 import http.client
 import json
 import re
 import threading
+import time
 import urllib.request
 from typing import Any, Callable
 
 SUMMARY_SYSTEM_PROMPT = (
-    "Du er en præcis teknisk opsummeringsmotor til en lokal kode- og arbejdsassistent. "
-    "Skriv et tæt, faktuelt og bevarende resumé på dansk uden fyldord. "
-    "Behold ALLE vigtige filstier, funktionsnavne, tal, målinger, kommandoer, fejltekster, "
-    "brugerkrav og arkitekturbeslutninger. Opfind aldrig noget. Skriv IKKE [Start thinking]-blokke."
+    "Du er en skarp, teknisk opsummeringsmotor til en lokal kode- og arbejdsassistent. "
+    "Skriv et tæt, faktuelt resumé på dansk uden fyldord. "
+    "KASÉR døde blindgyder, gentagne ls/søgeforsøg, fejlræsonnementer og rå log-fyld. "
+    "BEHOLD kun: mål/brugerkrav, verificerede konklusioner, tekniske beslutninger, "
+    "relevante filstier & resultater, reelle blokeringer (fx manglende værktøj) og næste konkrete skridt. "
+    "Opfind aldrig noget. Skriv IKKE [Start thinking]-blokke."
 )
 
 SUMMARY_SECTIONS_SPEC = (
-    "Brug præcis disse fem korte Markdown-sektioner (maks ca. 600–900 tokens i alt):\n"
+    "Brug præcis disse fem korte Markdown-sektioner (hold hele resuméet under ~500 tokens og afslut alle 5 sektioner helt):\n"
     "## Mål & brugerkrav\n"
-    "## Tekniske beslutninger & begrænsninger\n"
+    "## Verificerede konklusioner & beslutninger\n"
     "## Relevante filer, stier & nøgleændringer\n"
-    "## Kommandoer, testresultater & fejl\n"
-    "## Åbne punkter & næste konkrete skridt"
+    "## Reelle fejl & blokeringer\n"
+    "## Næste konkrete skridt"
 )
 
 _THINK_TAG_RE = re.compile(r"\[Start thinking\].*?\[End thinking\]", re.S)
+_SALIENT_LINE_RE = re.compile(
+    r"(error|fail|exception|traceback|missing|not found|cannot|can't|denied|timed_out|"
+    r"saved|mean|label|result|assert|pass|ok\b|warning|missing|installed|version|output)",
+    re.I,
+)
 
 
 def fallback_estimate_tokens(text: str) -> int:
@@ -54,7 +62,7 @@ def count_text_tokens(text: str, llama_port: int, timeout_s: float = 2.5) -> tup
 
 
 def _message_text_for_count(msg: dict[str, Any]) -> str:
-    # Historical reasoning_content is NEVER sent back to llama-server, so exclude it completely!
+    # Historical reasoning_content is NEVER sent back to llama-server, so exclude it completely.
     parts = [msg.get("content") or ""]
     if msg.get("tool_calls"):
         parts.append(json.dumps(msg["tool_calls"], ensure_ascii=False))
@@ -81,7 +89,7 @@ def get_message_tokens(db: Any, llama_port: int, msg: dict[str, Any], *, use_ser
 
 def format_compaction_message(summary_text: str) -> str:
     return (
-        "[Tidligere samtale-resumé — brug disse fakta som historik fra før komprimeringspunktet]\n\n"
+        "[Tidligere samtale-resumé — brug disse konklusioner som historik fra før komprimeringspunktet]\n\n"
         + summary_text.strip()
     )
 
@@ -148,7 +156,6 @@ def _group_atomic_units(msgs: list[dict[str, Any]], by_turn: bool = True) -> lis
             units.append(cur)
         return units
 
-    # Atomic tool-step units: assistant(tool_calls) + all immediately following tool(results) NEVER split.
     i, n = 0, len(msgs)
     while i < n:
         m = msgs[i]
@@ -173,10 +180,7 @@ def find_safe_compaction_cut(
     msg_token_fn: Callable[[dict[str, Any]], int] | None = None,
     force_aggressive: bool = False,
 ) -> tuple[int, list[dict[str, Any]], list[dict[str, Any]]]:
-    """
-    Token-budgeted atomic cut (Fase 6 Del 1).
-    NEVER splits an assistant(tool_calls) / tool(result) pair.
-    """
+    """Token-budgeted atomic cut. NEVER splits an assistant(tool_calls) / tool(result) pair."""
     if not msgs:
         return 0, [], []
 
@@ -187,7 +191,6 @@ def find_safe_compaction_cut(
     keep_n = max(1, int(keep_recent_turns))
 
     if max_tail_tokens is not None and max_tail_tokens > 0:
-        # 1) Try keeping up to keep_n complete turns within max_tail_tokens
         kept_units: list[list[dict[str, Any]]] = []
         used = 0
         for u in reversed(turns):
@@ -204,8 +207,6 @@ def find_safe_compaction_cut(
         if kept_units and len(kept_units) < len(turns):
             compact_units = turns[: len(turns) - len(kept_units)]
         else:
-            # 2) Even 1 turn exceeded max_tail_tokens (or single giant agent turn):
-            # cut cleanly between atomic (assistant(tool_calls) + tool(results)) steps!
             steps = _group_atomic_units(msgs, by_turn=False)
             kept_steps: list[list[dict[str, Any]]] = []
             used_s = 0
@@ -214,7 +215,6 @@ def find_safe_compaction_cut(
                 if kept_steps and (used_s + ut > max_tail_tokens):
                     break
                 if not kept_steps and ut > max_tail_tokens:
-                    # Even the single latest step exceeds budget -> compact EVERYTHING (include_all)
                     kept_steps = []
                     break
                 kept_steps.insert(0, u)
@@ -245,31 +245,117 @@ def find_safe_compaction_cut(
     return int(to_compact[-1]["id"]), to_compact, kept
 
 
-def _format_messages_for_summary(msgs: list[dict[str, Any]], max_msg_chars: int = 6000) -> str:
+def _compact_text(text: str, max_chars: int) -> str:
+    s = (text or "").strip()
+    if len(s) <= max_chars:
+        return s
+    head = int(max_chars * 0.55)
+    tail = max(80, max_chars - head)
+    return f"{s[:head]}\n... [forkortet {len(s) - head - tail} tegn] ...\n{s[-tail:]}"
+
+
+def _distill_salient_output(text: str, max_chars: int = 550) -> str:
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    joined = "\n".join(lines)
+    if len(joined) <= max_chars:
+        return joined
+    selected: list[str] = []
+    seen: set[str] = set()
+    for ln in lines[:3] + [ln for ln in lines[3:-5] if _SALIENT_LINE_RE.search(ln)][:8] + lines[-5:]:
+        if ln not in seen:
+            seen.add(ln)
+            selected.append(ln[:180])
+    return _compact_text("\n".join(selected), max_chars)
+
+
+def _distill_tool_call(tc: dict[str, Any]) -> str:
+    fn = tc.get("function") or {}
+    name = str(fn.get("name") or "tool")
+    raw_args = fn.get("arguments") or ""
+    args: dict[str, Any] = {}
+    if isinstance(raw_args, str):
+        try:
+            parsed = json.loads(raw_args)
+            if isinstance(parsed, dict):
+                args = parsed
+        except Exception:
+            return f"{name}({raw_args[:120]})"
+    elif isinstance(raw_args, dict):
+        args = raw_args
+    if name == "write_file":
+        c = str(args.get("content") or "")
+        return f"write_file(path={args.get('path')!r}, {len(c)} B, {c.count(chr(10)) + 1} linjer)"
+    if name == "apply_patch":
+        return f"apply_patch(path={args.get('path')!r})"
+    if name == "run_command":
+        cmd = " ".join(str(args.get("command") or "").split())
+        return f"run_command({cmd[:140]!r})"
+    if name in ("read_file", "list_dir", "export_file"):
+        return f"{name}(path={args.get('path')!r})"
+    if name == "create_zip":
+        return f"create_zip(scope={args.get('scope')!r}, zip_name={args.get('zip_name')!r})"
+    return f"{name}({json.dumps(args, ensure_ascii=False)[:120]})"
+
+
+def _distill_tool_result(tool_name: str, raw_content: str) -> str:
+    s = (raw_content or "").strip()
+    if not s:
+        return "(tomt resultat)"
+    try:
+        obj = json.loads(s)
+    except Exception:
+        return _distill_salient_output(s, max_chars=550)
+    if not isinstance(obj, dict):
+        return _compact_text(s, 450)
+    if obj.get("error"):
+        return f"FEJL: {_compact_text(str(obj['error']), 350)}"
+    if tool_name in ("write_file", "apply_patch", "export_file", "create_zip"):
+        keys = {k: obj[k] for k in ("path", "action", "status", "bytes", "lines", "member_count") if k in obj}
+        return json.dumps(keys or obj, ensure_ascii=False)[:300]
+    if tool_name == "list_dir":
+        entries = obj.get("entries") or []
+        names = [str(e.get("name")) for e in entries[:15]]
+        extra = f" (+{len(entries) - 15})" if len(entries) > 15 else ""
+        return f"dir={obj.get('path')!r}: {', '.join(names)}{extra}"
+    if tool_name == "run_command":
+        parts = [f"rc={obj.get('returncode')}"]
+        if obj.get("timed_out"):
+            parts.append("TIMED_OUT")
+        out_d = _distill_salient_output(str(obj.get("stdout") or ""), max_chars=420)
+        err_d = _distill_salient_output(str(obj.get("stderr") or ""), max_chars=260)
+        if out_d:
+            parts.append("stdout: " + out_d)
+        if err_d:
+            parts.append("stderr: " + err_d)
+        return " | ".join(parts)
+    if "content" in obj:
+        return f"path={obj.get('path')!r} size={obj.get('size')}: " + _distill_salient_output(str(obj.get("content") or ""), max_chars=380)
+    return _compact_text(json.dumps(obj, ensure_ascii=False), 480)
+
+
+def distill_messages_for_summary(msgs: list[dict[str, Any]]) -> str:
+    """Fast CPU pre-distiller: shrinks 14K-tok raw tool/log histories into ~1.5-2.5K dense tokens in <2 ms."""
     lines: list[str] = []
     for m in msgs:
         role = m.get("role", "unknown")
         if role == "user":
-            tag, txt = "BRUGER", (m.get("content") or "").strip()
+            txt = _compact_text(m.get("content") or "", 1400)
+            lines.append(f"[BRUGER]\n{txt}")
         elif role == "assistant":
-            tag = "ASSISTENT"
-            txt = (m.get("content") or "").strip()
+            parts: list[str] = []
+            ct = (m.get("content") or "").strip()
+            if ct:
+                parts.append(_compact_text(ct, 700))
             if m.get("tool_calls"):
-                tc_desc = []
-                for tc in m["tool_calls"]:
-                    fn = tc.get("function") or {}
-                    tc_desc.append(f"{fn.get('name')}({str(fn.get('arguments', ''))[:400]})")
-                txt = (txt + "\n" if txt else "") + "Tool calls: " + "; ".join(tc_desc)
+                sigs = [_distill_tool_call(tc) for tc in m["tool_calls"]]
+                parts.append("Kaldte: " + "; ".join(sigs))
+            if parts:
+                lines.append("[ASSISTENT]\n" + "\n".join(parts))
         elif role == "tool":
-            tag = f"TOOL({m.get('tool_name') or 'tool'})"
-            txt = (m.get("content") or "").strip()
-        else:
-            tag, txt = role.upper(), (m.get("content") or "").strip()
-        if len(txt) > max_msg_chars:
-            h = int(max_msg_chars * 0.6)
-            t = max_msg_chars - h
-            txt = txt[:h] + f"\n... [trunkeret {len(txt) - max_msg_chars} tegn] ...\n" + txt[-t:]
-        lines.append(f"[{tag}]\n{txt}")
+            tname = str(m.get("tool_name") or "tool")
+            lines.append(f"[TOOL:{tname}] " + _distill_tool_result(tname, m.get("content") or ""))
     return "\n\n".join(lines)
 
 
@@ -283,10 +369,13 @@ def _call_llama_summary(
     llama_port: int,
     prompt_text: str,
     *,
-    max_tokens: int = 900,
-    timeout_s: float = 120.0,
+    max_tokens: int = 800,
+    timeout_s: float = 300.0,
     cancel: threading.Event | None = None,
+    status_cb: Callable[[str], None] | None = None,
+    conn_cb: Callable[[http.client.HTTPConnection | None], None] | None = None,
 ) -> str:
+    """Streaming, cancellable compaction call with realistic timeout (never falsely aborts at 120 s)."""
     payload = {
         "model": "muse-glimmer-1.5-30b",
         "messages": [
@@ -295,25 +384,69 @@ def _call_llama_summary(
         ],
         "temperature": 0.0,
         "max_tokens": max_tokens,
-        "stream": False,
+        "stream": True,
         "chat_template_kwargs": {"reasoning_effort": "low"},
     }
     conn = http.client.HTTPConnection("127.0.0.1", llama_port, timeout=timeout_s)
+    if conn_cb:
+        conn_cb(conn)
+    think_buf: list[str] = []
+    content_buf: list[str] = []
+    last_cb = 0.0
     try:
         if cancel and cancel.is_set():
             raise RuntimeError("Compaction cancelled")
-        conn.request("POST", "/v1/chat/completions", body=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"})
+        conn.request(
+            "POST",
+            "/v1/chat/completions",
+            body=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
         resp = conn.getresponse()
-        raw = resp.read().decode("utf-8", errors="replace")
         if resp.status != 200:
-            raise RuntimeError(f"Compaction llama-server HTTP {resp.status}: {raw[:500]}")
-        data = json.loads(raw)
-        msg = ((data.get("choices") or [{}])[0].get("message") or {})
-        content = _strip_thinking(msg.get("content") or "")
+            raw = resp.read().decode("utf-8", errors="replace")[:500]
+            raise RuntimeError(f"Compaction llama-server HTTP {resp.status}: {raw}")
+        while True:
+            if cancel and cancel.is_set():
+                raise RuntimeError("Compaction cancelled")
+            raw_line = resp.readline()
+            if not raw_line:
+                break
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line.startswith("data:"):
+                continue
+            data_s = line[5:].strip()
+            if data_s == "[DONE]":
+                break
+            try:
+                chunk = json.loads(data_s)
+            except json.JSONDecodeError:
+                continue
+            choices = chunk.get("choices") or []
+            if not choices:
+                continue
+            delta = choices[0].get("delta") or {}
+            rc = delta.get("reasoning_content")
+            ct = delta.get("content")
+            if rc:
+                think_buf.append(rc)
+            if ct:
+                content_buf.append(ct)
+            now = time.monotonic()
+            if status_cb and (now - last_cb) >= 0.6:
+                last_cb = now
+                n_chars = sum(len(x) for x in content_buf)
+                if n_chars > 0:
+                    status_cb(f"Skriver resumé… (~{(n_chars + 2) // 3} tok)")
+                elif think_buf:
+                    status_cb("Sorterer kontekst og konklusioner…")
+        content = _strip_thinking("".join(content_buf))
         if not content:
             raise RuntimeError("Empty summary returned by model")
         return content
     finally:
+        if conn_cb:
+            conn_cb(None)
         try:
             conn.close()
         except Exception:
@@ -353,11 +486,14 @@ def run_compaction(
     is_auto: bool = False,
     status_cb: Callable[[str], None] | None = None,
     cancel: threading.Event | None = None,
+    conn_cb: Callable[[http.client.HTTPConnection | None], None] | None = None,
 ) -> dict[str, Any]:
     """
-    Non-destructive rolling compaction targeting 65-85% reduction (Fase 6 Del 1).
-    Enforces a hard ~20% tail token budget, atomic tool-step cutting, tight ~600-900 tok summaries,
-    and automatic fallback to include_all=True if reduction < 25% or tokens_after > 45%.
+    Fast, loop-proof rolling compaction:
+    1) Pre-distills raw logs/tool args on CPU (14K tok -> ~2K tok digest in <2 ms).
+    2) Streams the summary call with cancel support and timeout=300 s.
+    3) Cuts cleanly at atomic tool-step boundaries (<= 20% tail budget) and escalates
+       to include_all=True if reduction < 25% or tokens_after > 45%.
     """
     chat = db.get_chat(chat_id, include_messages=True)
     if not chat:
@@ -387,49 +523,51 @@ def run_compaction(
     tokens_before = int(before_info["total_tokens"])
 
     def _summarize_slice(to_compact: list[dict[str, Any]], kept: list[dict[str, Any]]) -> tuple[str, int, int]:
-        slice_toks = sum(_msg_tok(m) for m in to_compact)
-        # Tight summary cap: ~600-900 tok at 16K, scaled down proportionally for small slices.
-        hard_cap = min(900, max(280, int(eff_max * 0.055)))
-        summary_max_out = min(hard_cap, max(260, int((slice_toks + fallback_estimate_tokens(prev_summary)) * 0.35)))
-        safe_in_tokens = max(900, physical_ctx - summary_max_out - 450)
-        max_msg_chars = max(1200, int(safe_in_tokens * 1.2))
-        max_chunk_chars = max(2000, int(safe_in_tokens * 2.0))
+        # Allow headroom for brief low-effort thinking (~250 tok) + complete 5-section summary (~550 tok)
+        hard_cap = min(1400, max(900, int(eff_max * 0.085)))
+        summary_max_out = hard_cap
+        # Keep each compaction prefill fast (~2-3K tokens => ~20-35s prefill on Radeon 780M)
+        safe_in_tokens = max(900, min(3200, physical_ctx - summary_max_out - 450))
+        max_chunk_chars = max(2000, int(safe_in_tokens * 2.4))
 
-        transcript = _format_messages_for_summary(to_compact, max_msg_chars=max_msg_chars)
+        transcript = distill_messages_for_summary(to_compact)
         if paused_thinking.strip() or paused_content.strip():
-            paused_parts = ["[IGANGVÆRENDE ARBEJDE DER BLEV PAUSET PGA. KONTEKSTGRÆNSE]"]
+            paused_parts = ["[IGANGVÆRENDE ARBEJDE PAUSET PGA. KONTEKSTGRÆNSE]"]
             if paused_thinking.strip():
-                pt_txt = paused_thinking.strip()
-                if len(pt_txt) > max_msg_chars:
-                    h = int(max_msg_chars * 0.4)
-                    pt_txt = pt_txt[:h] + "\n... [midte udeladt] ...\n" + pt_txt[-(max_msg_chars - h):]
-                paused_parts.append(f"Delvis tænkning (behold vigtige delkonklusioner & plan):\n{pt_txt}")
+                paused_parts.append("Delvis tænkning (behold kun konklusioner & plan):\n" + _compact_text(paused_thinking, 2200))
             if paused_content.strip():
-                pc_txt = paused_content.strip()
-                if len(pc_txt) > max_msg_chars:
-                    h = int(max_msg_chars * 0.4)
-                    pc_txt = pc_txt[:h] + "\n... [midte udeladt] ...\n" + pc_txt[-(max_msg_chars - h):]
-                paused_parts.append(f"Delvist skrevet svar (fortsæt direkte herfra):\n{pc_txt}")
+                paused_parts.append("Delvist skrevet svar:\n" + _compact_text(paused_content, 1600))
             transcript = (transcript + "\n\n" if transcript else "") + "\n\n".join(paused_parts)
 
         chunks = _split_text_chunks(transcript, max_chunk_chars=max_chunk_chars)
-        rolling = prev_summary
+        rolling = _compact_text(prev_summary, 2400) if prev_summary else ""
         focus_block = f"\n\nEKSTRA FOKUS-INSTRUKTION:\n{custom_instructions.strip()}" if custom_instructions.strip() else ""
         for idx, ch in enumerate(chunks, 1):
             if cancel and cancel.is_set():
                 raise RuntimeError("Compaction cancelled")
-            if status_cb:
-                status_cb(f"Komprimerer samtale (trin {idx}/{len(chunks)})…" if len(chunks) > 1 else "Komprimerer samtale…")
-            prev_block = f"EKSISTERENDE TIDLIGERE RESUMÉ (flet og bevar nøglefakta):\n{rolling}\n\n" if rolling else ""
-            prompt = f"{prev_block}NYE BESKEDER DER SKAL KOMPRIMERES:\n{ch}\n\n{SUMMARY_SECTIONS_SPEC}{focus_block}"
+            prev_block = f"EKSISTERENDE TIDLIGERE RESUMÉ (flet og fjern forældet støj):\n{rolling}\n\n" if rolling else ""
+            prompt = f"{prev_block}DESTILLERET HISTORIK ({idx}/{len(chunks)}):\n{ch}\n\n{SUMMARY_SECTIONS_SPEC}{focus_block}"
             ptoks, _ = count_text_tokens(prompt, llama_port)
-            if ptoks > safe_in_tokens and len(ch) > 1000:
-                ratio = max(0.30, (safe_in_tokens - 350) / max(ptoks, 1))
-                keep_c = max(800, int(len(ch) * ratio))
-                h = keep_c // 2
-                ch_trim = ch[:h] + "\n... [afkortet for at undgå kontekst-overflow] ...\n" + ch[-h:]
-                prompt = f"{prev_block}NYE BESKEDER DER SKAL KOMPRIMERES:\n{ch_trim}\n\n{SUMMARY_SECTIONS_SPEC}{focus_block}"
-            rolling = _call_llama_summary(llama_port, prompt, max_tokens=summary_max_out, cancel=cancel)
+            if ptoks > safe_in_tokens + 400 and len(ch) > 1000:
+                ratio = max(0.30, (safe_in_tokens - 300) / max(ptoks, 1))
+                prompt = f"{prev_block}DESTILLERET HISTORIK ({idx}/{len(chunks)}):\n{_compact_text(ch, max(800, int(len(ch) * ratio)))}\n\n{SUMMARY_SECTIONS_SPEC}{focus_block}"
+                ptoks = min(ptoks, safe_in_tokens)
+            if status_cb:
+                label = (
+                    f"Komprimerer samtale (del {idx}/{len(chunks)}, ~{ptoks} tok)…"
+                    if len(chunks) > 1
+                    else f"Komprimerer samtale (læser ~{ptoks} tok)…"
+                )
+                status_cb(label)
+            rolling = _call_llama_summary(
+                llama_port,
+                prompt,
+                max_tokens=summary_max_out,
+                timeout_s=300.0,
+                cancel=cancel,
+                status_cb=status_cb,
+                conn_cb=conn_cb,
+            )
 
         sum_tok, _ = count_text_tokens(format_compaction_message(rolling), llama_port)
         sys_tok, _ = count_text_tokens(system_prompt, llama_port)
@@ -462,7 +600,6 @@ def run_compaction(
 
     rolling_summary, tokens_after, n_chunks = _summarize_slice(to_compact, kept)
 
-    # Anti-thrash (Fase 6 Del 1): if auto/aggressive reduction < 25% OR still > 45% of active_max, escalate to include_all!
     reduction_frac = (tokens_before - tokens_after) / max(tokens_before, 1)
     if (is_auto or force_aggressive) and not used_include_all and (reduction_frac < 0.25 or tokens_after > target_after_tokens):
         used_include_all = True

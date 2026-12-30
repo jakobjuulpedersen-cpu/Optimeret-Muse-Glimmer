@@ -1206,7 +1206,12 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                     chat_sb = app.sandboxes.get(chat_id)
 
                 mid_compactions_done = 0
+                auto_compactions_done = 0
                 resume_after_pause = False
+
+                def _set_turn_conn(c_obj: http.client.HTTPConnection | None) -> None:
+                    with app.turns_lock:
+                        turn["conn"] = c_obj
 
                 for round_idx in range(MAX_TOOL_ROUNDS):
                     if cancel.is_set():
@@ -1225,8 +1230,13 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                     need_auto = (not resume_after_pause) and auto_en and usage["total_tokens"] >= thresh_tok
                     need_emergency = (not resume_after_pause) and usage["total_tokens"] >= max(1200, phys_ctx - 550)
                     if need_auto or need_emergency:
+                        if auto_compactions_done >= MAX_MID_STREAM_COMPACTIONS:
+                            emit("error", {"error": "Nåede loftet på 2 auto-komprimeringer i samme tur — stopper rent for at undgå loop. Hæv kontekstvinduet eller send /compact."})
+                            emit_terminal("turn_error", {"error": "Auto-compact loop guard triggered"})
+                            return
+                        auto_compactions_done += 1
+                        set_phase("compacting", "Komprimerer samtale…")
                         try:
-                            set_phase("compacting", "Komprimerer samtale…")
                             cres = _cp.run_compaction(
                                 app.db, app.llama_port, chat_id,
                                 physical_ctx=phys_ctx,
@@ -1238,6 +1248,7 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                                 is_auto=True,
                                 status_cb=lambda s: set_phase("compacting", s),
                                 cancel=cancel,
+                                conn_cb=_set_turn_conn,
                             )
                             if cres.get("skipped") and need_emergency:
                                 cres = _cp.run_compaction(
@@ -1251,15 +1262,31 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                                     is_auto=True,
                                     status_cb=lambda s: set_phase("compacting", s),
                                     cancel=cancel,
+                                    conn_cb=_set_turn_conn,
                                 )
-                            if not cres.get("skipped"):
-                                fresh_chat = app.db.get_chat(chat_id, include_messages=True)
-                                assert fresh_chat is not None
-                                usage = app.chat_context_usage(fresh_chat, use_server=True)
-                                cres["context_usage"] = usage
-                                emit("compacted", cres)
                         except Exception as e:
-                            emit("error", {"error": f"Auto-compact fejl: {e}"})
+                            if cancel.is_set():
+                                emit_terminal("turn_aborted", {"cancelled": True})
+                                return
+                            # Fail closed: NEVER swallow compaction errors and re-prefill uncompacted 14K context!
+                            emit("error", {"error": f"Auto-compact fejlede — stopper for at undgå loop: {e}"})
+                            emit_terminal("turn_error", {"error": f"Auto-compact failed: {e}"})
+                            return
+
+                        if not cres.get("skipped"):
+                            fresh_chat = app.db.get_chat(chat_id, include_messages=True)
+                            assert fresh_chat is not None
+                            usage = app.chat_context_usage(fresh_chat, use_server=True)
+                            cres["context_usage"] = usage
+                            emit("compacted", cres)
+                            if usage["total_tokens"] >= int(active_max * 0.85):
+                                emit("error", {"error": f"Konteksten er stadig på {usage['total_tokens']} / {active_max} tok efter komprimering — stopper sikkert for at undgå loop."})
+                                emit_terminal("turn_error", {"error": "Compaction could not free enough context"})
+                                return
+                        elif need_emergency:
+                            emit("error", {"error": "Konteksten er fuld og kan ikke komprimeres yderligere — stopper sikkert."})
+                            emit_terminal("turn_error", {"error": "Context full and uncompactable"})
+                            return
 
                     emit("context_usage", usage)
                     oai_msgs = _messages_for_openai(fresh_chat, app.sandboxes.allow_network, uploads=uploads, sandbox_engine=app.sandboxes.engine)
@@ -1534,20 +1561,29 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                             },
                         )
                         time.sleep(0.25)
-                        cres = _cp.run_compaction(
-                            app.db, app.llama_port, chat_id,
-                            physical_ctx=phys_ctx,
-                            active_max_ctx=active_max,
-                            system_prompt=sys_p,
-                            tools_overhead_tokens=usage["tools_tokens"],
-                            paused_thinking=full_reasoning,
-                            paused_content=full_content,
-                            include_all=True,
-                            force_aggressive=True,
-                            is_auto=True,
-                            status_cb=lambda s: set_phase("compacting", s),
-                            cancel=cancel,
-                        )
+                        try:
+                            cres = _cp.run_compaction(
+                                app.db, app.llama_port, chat_id,
+                                physical_ctx=phys_ctx,
+                                active_max_ctx=active_max,
+                                system_prompt=sys_p,
+                                tools_overhead_tokens=usage["tools_tokens"],
+                                paused_thinking=full_reasoning,
+                                paused_content=full_content,
+                                include_all=True,
+                                force_aggressive=True,
+                                is_auto=True,
+                                status_cb=lambda s: set_phase("compacting", s),
+                                cancel=cancel,
+                                conn_cb=_set_turn_conn,
+                            )
+                        except Exception as e:
+                            if cancel.is_set():
+                                emit_terminal("turn_aborted", {"cancelled": True})
+                                return
+                            emit("error", {"error": f"Mid-stream komprimering fejlede: {e}"})
+                            emit_terminal("turn_error", {"error": f"Mid-stream compaction failed: {e}"})
+                            return
                         if cres.get("skipped"):
                             emit("error", {"error": "Mid-stream komprimering sprunget over — stopper sikkert."})
                             break
