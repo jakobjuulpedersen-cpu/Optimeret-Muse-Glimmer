@@ -139,7 +139,8 @@ class AppState:
         mode = chat["mode"]
         uploads = self.sandboxes.get(chat["id"]).list_categorized()["uploads"] if mode == "sandbox" else None
         sys_p = _te.system_prompt_for_mode(
-            mode, chat.get("workdir") or "", self.sandboxes.allow_network, uploads=uploads, sandbox_engine=self.sandboxes.engine
+            mode, chat.get("workdir") or "", self.sandboxes.allow_network,
+            uploads=uploads, sandbox_engine=self.sandboxes.engine, capabilities=self.sandboxes.get_capabilities(),
         )
         tools_tok = self.get_tools_overhead_tokens(mode) if mode in ("sandbox", "host") else 0
         usage = _cp.estimate_context_usage(
@@ -290,12 +291,13 @@ def _parse_inline_thinking_chunk(raw: str, state: dict[str, Any]) -> list[tuple[
 
 
 def _messages_for_openai(
-    chat: dict[str, Any], allow_network: bool, uploads: list[dict[str, Any]] | None = None, sandbox_engine: str = "bubblewrap"
+    chat: dict[str, Any], allow_network: bool, uploads: list[dict[str, Any]] | None = None,
+    sandbox_engine: str = "bubblewrap", capabilities: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     mode = chat["mode"]
     workdir = chat.get("workdir") or ""
     out: list[dict[str, Any]] = [
-        {"role": "system", "content": _te.system_prompt_for_mode(mode, workdir, allow_network, uploads=uploads, sandbox_engine=sandbox_engine)}
+        {"role": "system", "content": _te.system_prompt_for_mode(mode, workdir, allow_network, uploads=uploads, sandbox_engine=sandbox_engine, capabilities=capabilities)}
     ]
     comps = chat.get("compactions") or []
     latest_comp = comps[-1] if comps else None
@@ -857,7 +859,7 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                     if chat:
                         mode = chat["mode"]
                         uploads = app.sandboxes.get(chat["id"]).list_categorized()["uploads"] if mode == "sandbox" else None
-                        sys_p = _te.system_prompt_for_mode(mode, chat.get("workdir") or "", app.sandboxes.allow_network, uploads=uploads, sandbox_engine=app.sandboxes.engine)
+                        sys_p = _te.system_prompt_for_mode(mode, chat.get("workdir") or "", app.sandboxes.allow_network, uploads=uploads, sandbox_engine=app.sandboxes.engine, capabilities=app.sandboxes.get_capabilities())
                         tools_tok = app.get_tools_overhead_tokens(mode) if mode in ("sandbox", "host") else 0
                         st_tok, _ = _cp.count_text_tokens(_cp.format_compaction_message(text), app.llama_port)
                         sys_tok, _ = _cp.count_text_tokens(sys_p, app.llama_port)
@@ -1024,7 +1026,7 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
             want_stream = bool(body.get("stream", False))
             mode = chat["mode"]
             uploads = app.sandboxes.get(chat_id).list_categorized()["uploads"] if mode == "sandbox" else None
-            sys_p = _te.system_prompt_for_mode(mode, chat.get("workdir") or "", app.sandboxes.allow_network, uploads=uploads, sandbox_engine=app.sandboxes.engine)
+            sys_p = _te.system_prompt_for_mode(mode, chat.get("workdir") or "", app.sandboxes.allow_network, uploads=uploads, sandbox_engine=app.sandboxes.engine, capabilities=app.sandboxes.get_capabilities())
             t_tok = app.get_tools_overhead_tokens(mode) if mode in ("sandbox", "host") else 0
             phys = app.get_physical_ctx()
             active_max = min(int(chat.get("max_context_tokens") or phys), phys)
@@ -1166,7 +1168,7 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                     custom = user_text[len("/compact") :].strip()
                     set_phase("compacting", "Komprimerer samtale…")
                     uploads = app.sandboxes.get(chat_id).list_categorized()["uploads"] if mode == "sandbox" else None
-                    sys_p = _te.system_prompt_for_mode(mode, chat.get("workdir") or "", app.sandboxes.allow_network, uploads=uploads, sandbox_engine=app.sandboxes.engine)
+                    sys_p = _te.system_prompt_for_mode(mode, chat.get("workdir") or "", app.sandboxes.allow_network, uploads=uploads, sandbox_engine=app.sandboxes.engine, capabilities=app.sandboxes.get_capabilities())
                     t_tok = app.get_tools_overhead_tokens(mode) if mode in ("sandbox", "host") else 0
                     res = _cp.run_compaction(
                         app.db, app.llama_port, chat_id,
@@ -1220,7 +1222,7 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                     fresh_chat = app.db.get_chat(chat_id, include_messages=True)
                     assert fresh_chat is not None
                     uploads = chat_sb.list_categorized()["uploads"] if chat_sb else None
-                    sys_p = _te.system_prompt_for_mode(mode, fresh_chat.get("workdir") or "", app.sandboxes.allow_network, uploads=uploads, sandbox_engine=app.sandboxes.engine)
+                    sys_p = _te.system_prompt_for_mode(mode, fresh_chat.get("workdir") or "", app.sandboxes.allow_network, uploads=uploads, sandbox_engine=app.sandboxes.engine, capabilities=app.sandboxes.get_capabilities())
                     usage = app.chat_context_usage(fresh_chat, use_server=True)
                     active_max = usage["max_context_tokens"]
                     auto_en = usage["auto_compact_enabled"]
@@ -1289,7 +1291,7 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                             return
 
                     emit("context_usage", usage)
-                    oai_msgs = _messages_for_openai(fresh_chat, app.sandboxes.allow_network, uploads=uploads, sandbox_engine=app.sandboxes.engine)
+                    oai_msgs = _messages_for_openai(fresh_chat, app.sandboxes.allow_network, uploads=uploads, sandbox_engine=app.sandboxes.engine, capabilities=app.sandboxes.get_capabilities())
                     cont_tok_overhead = 0
                     was_resumed = resume_after_pause
                     if resume_after_pause:

@@ -300,11 +300,13 @@ def system_prompt_for_mode(
     allow_network: bool = False,
     uploads: list[dict[str, Any]] | None = None,
     sandbox_engine: str = "bubblewrap",
+    capabilities: dict[str, Any] | None = None,
 ) -> str:
+    math_note = "Format mathematical formulas with LaTeX delimiters ($...$ inline, $$...$$ display) so the UI renders typeset math."
     if mode == "chat":
         return (
             "You are Muse Glimmer 1.5, a helpful, concise technical assistant running locally on the user's laptop. "
-            "Respond in the same language as the user."
+            f"Respond in the same language as the user. {math_note}"
         )
     if mode == "sandbox":
         net_note = "Network access is currently ENABLED inside the sandbox." if allow_network else "Network access is DISABLED inside the sandbox."
@@ -312,20 +314,49 @@ def system_prompt_for_mode(
         upload_block = ""
         if uploads:
             lines = [f"- /workspace/{u['path']} ({u['size']} B)" for u in uploads[:40]]
-            upload_block = "\nUploaded files available in /workspace/uploads/:\n" + "\n".join(lines) + "\n"
+            upload_block = "\nUploaded files in /workspace/uploads/:\n" + "\n".join(lines) + "\n"
+
+        caps = capabilities or {}
+        py_list = ", ".join(caps.get("py_pkgs") or [
+            "numpy", "scipy", "h5py", "pandas", "openpyxl", "pypdf",
+            "pdfplumber", "python-docx", "python-pptx", "matplotlib", "pillow", "pyyaml", "tabulate",
+        ])
+        pdf_list = "; ".join(caps.get("pdf_tools") or ["matplotlib.backends.backend_pdf.PdfPages"])
+        cli_list = ", ".join(caps.get("cli_tools") or ["python3", "g++ (-std=c++20)"])
+        miss_pkgs = ", ".join(caps.get("missing_pkgs") or [])
+        miss_bins = ", ".join(caps.get("missing_bins") or [])
+        latex_tip = (
+            "For LaTeX PDFs, run directly: `pdflatex -interaction=nonstopmode -output-directory=/workspace/outputs doc.tex` (do NOT waste turns probing with which/ls/kpsewhich — TeX Live is ready!)."
+            if caps.get("latex_ok")
+            else "No LaTeX compiler is installed in this sandbox — generate PDFs via matplotlib PdfPages (or .docx with python-docx)."
+        )
+        missing_line = ""
+        if miss_pkgs or miss_bins:
+            parts = []
+            if miss_pkgs:
+                parts.append(f"Python: {miss_pkgs}")
+            if miss_bins:
+                parts.append(f"CLI: {miss_bins}")
+            missing_line = f"NOT installed (do NOT try to import or search for these): {' | '.join(parts)}.\n"
+
         return (
-            f"You are Muse Glimmer 1.5 running locally inside a {eng_label}.\n"
-            "Working directory: /workspace (completely isolated from the user's host PC).\n"
-            "Directories: /workspace/uploads/ (user files), /workspace/outputs/ (deliverables for download cards).\n"
-            "Python 3.12 preinstalled packages: numpy, scipy (scipy.io.loadmat/savemat for MATLAB .mat v5-v7), h5py (.mat v7.3), "
-            "pandas, openpyxl, pypdf, pdfplumber, python-docx, python-pptx, matplotlib (Agg), pillow, pyyaml, tabulate.\n"
+            f"You are Muse Glimmer 1.5 running locally inside {'a ' if eng_label.startswith('h') else 'an '}{eng_label}.\n"
+            "Working directory: /workspace (completely isolated from host PC). "
+            "Directories: /workspace/uploads/ (user files), /workspace/outputs/ (deliverables for Download cards).\n"
+            "VERIFIED ENVIRONMENT (use directly in one shot — skip unnecessary discovery commands):\n"
+            f"- CLI/compilers: {cli_list}\n"
+            f"- PDF generation: {pdf_list}\n"
+            f"- {latex_tip}\n"
+            f"- Python 3.12 packages: {py_list} (scipy.io.loadmat/savemat for .mat v5-v7; h5py for .mat v7.3; matplotlib backend is Agg).\n"
+            f"{missing_line}"
             f"{net_note}{upload_block}\n"
-            "Use export_file or create_zip (or write directly to /workspace/outputs/) to hand deliverables back to the user.\n"
-            "Write a brief 1-line status update before larger work blocks (no excessive chatter) so the user can follow your plan."
+            f"{math_note}\n"
+            "Write deliverables to /workspace/outputs/ (or call export_file / create_zip) for 1-click Download cards. "
+            "Give a brief 1-line status update before larger work blocks."
         )
     return (
         "You are Muse Glimmer 1.5 running locally with explicit opt-in access to the user's host PC directory:\n"
         f"{workdir}\n"
         "Use relative paths inside that directory. All writes and shell commands require explicit user approval before running. "
-        "Write a brief 1-line status update before larger work blocks and keep changes minimal."
+        f"{math_note} Write a brief 1-line status update before larger work blocks and keep changes minimal."
     )

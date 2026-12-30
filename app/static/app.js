@@ -110,12 +110,16 @@
         const encoded = btoa(unescape(encodeURIComponent(p.val)));
         return `<div class="code-block"><div class="code-header"><span>${escHtml(p.lang || "text")}</span><button class="pill-btn sm copy-code-btn" data-b64="${encoded}">Kopiér</button></div><pre><code>${highlightCode(p.val, p.lang)}</code></pre></div>`;
       }
+      if (window.MuseMath) {
+        const { text: safeTxt, slots } = window.MuseMath.extractMath(p.val);
+        return window.MuseMath.restoreMath(renderTextBlocks(safeTxt), slots);
+      }
       return renderTextBlocks(p.val);
     }).join("");
   }
 
   function renderInline(s) {
-    let out = escHtml(s);
+    let out = escHtml(s).replace(/\\\$/g, "$");
     out = out.replace(/`([^`]+)`/g, '<code class="inline">$1</code>');
     out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
     out = out.replace(/\*([^*]+)\*/g, "<em>$1</em>");
@@ -1003,6 +1007,11 @@
     if (btn) {
       const txt = decodeURIComponent(escape(atob(btn.dataset.b64)));
       navigator.clipboard.writeText(txt).then(() => toast("Kode kopieret til udklipsholder"));
+    }
+    const texBtn = ev.target.closest(".copy-tex-btn");
+    if (texBtn) {
+      const txt = decodeURIComponent(escape(atob(texBtn.dataset.texB64)));
+      navigator.clipboard.writeText(txt).then(() => toast("LaTeX-kilde kopieret"));
     }
     const pop = $("ctxPopover");
     if (!pop.classList.contains("hidden") && !ev.target.closest("#ctxPopover") && !ev.target.closest("#ctxIndicatorBtn")) {

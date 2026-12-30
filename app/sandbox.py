@@ -810,7 +810,7 @@ class ChatSandbox:
                     py_bin = "/opt/python3.12/bin/python3"
         bwrap_cmd += ["--setenv", "PATH", path_val]
 
-        for opt in ("/etc/alternatives", "/etc/ld.so.cache"):
+        for opt in ("/etc/alternatives", "/etc/ld.so.cache", "/etc/fonts", "/etc/texlive", "/var/lib/texmf"):
             if os.path.exists(opt):
                 bwrap_cmd += ["--ro-bind", opt, opt]
         if allow_network:
@@ -890,6 +890,86 @@ class SandboxManager:
         self.allow_network: bool = False
         self._lock = threading.Lock()
         self._instances: dict[str, ChatSandbox] = {}
+        self._cap_cache: dict[str, Any] | None = None
+
+    def get_capabilities(self) -> dict[str, Any]:
+        """Caches verified sandbox tool/package inventory so the model never wastes turns guessing."""
+        if self._cap_cache is not None:
+            return self._cap_cache
+        if is_windows() or self.engine == "docker":
+            caps: dict[str, Any] = {
+                "engine": "docker",
+                "py_pkgs": [
+                    "numpy", "scipy", "h5py", "pandas", "openpyxl", "pypdf",
+                    "pdfplumber", "python-docx", "python-pptx", "matplotlib", "pillow", "pyyaml", "tabulate",
+                ],
+                "missing_pkgs": ["sympy", "reportlab", "weasyprint", "fpdf"],
+                "pdf_tools": ["matplotlib PdfPages", "python-docx (no pdflatex in slim image)"],
+                "cli_tools": ["python3", "g++ (-std=c++20)"],
+                "missing_bins": ["pdflatex", "xelatex", "lualatex", "libreoffice", "pandoc", "wkhtmltopdf"],
+                "latex_ok": False,
+            }
+            self._cap_cache = caps
+            return caps
+
+        # Linux bwrap: check exact host read-only binaries & TeX Live fmt availability
+        tex_fmts = pathlib.Path("/var/lib/texmf/web2c/pdftex/pdflatex.fmt").exists() and pathlib.Path("/etc/texlive/web2c/texmf.cnf").exists()
+        check_bins = {
+            "g++": "g++ (-std=c++20)",
+            "gcc": "gcc",
+            "make": "make",
+            "cmake": "cmake",
+            "zip": "zip",
+            "unzip": "unzip",
+            "libreoffice": "libreoffice --headless --convert-to pdf",
+            "gs": "gs",
+            "pdftoppm": "pdftoppm",
+            "pdfinfo": "pdfinfo",
+        }
+        cli_tools = ["python3"] + [lbl for b, lbl in check_bins.items() if shutil.which(b)]
+        pdf_tools: list[str] = []
+        missing_bins: list[str] = []
+        for tex_bin, fmt_rel in [
+            ("pdflatex", "pdftex/pdflatex.fmt"),
+            ("xelatex", "xetex/xelatex.fmt"),
+            ("lualatex", "luahbtex/lualatex.fmt"),
+        ]:
+            if shutil.which(tex_bin) and tex_fmts and pathlib.Path(f"/var/lib/texmf/web2c/{fmt_rel}").exists():
+                pdf_tools.append(f"{tex_bin} (-interaction=nonstopmode)")
+            else:
+                missing_bins.append(tex_bin)
+        if shutil.which("libreoffice"):
+            pdf_tools.append("libreoffice --headless --convert-to pdf (from .docx/.pptx/.html)")
+        pdf_tools.append("matplotlib.backends.backend_pdf.PdfPages (plots & math)")
+        for miss_b in ("pandoc", "wkhtmltopdf", "clang"):
+            if not shutil.which(miss_b):
+                missing_bins.append(miss_b)
+
+        py_pkgs = [
+            "numpy", "scipy", "h5py", "pandas", "openpyxl", "pypdf",
+            "pdfplumber", "python-docx", "python-pptx", "matplotlib", "pillow", "pyyaml", "tabulate",
+        ]
+        missing_pkgs: list[str] = []
+        if SANDBOX_VENV_DIR.exists():
+            sp = next(SANDBOX_VENV_DIR.glob("lib/python*/site-packages"), None)
+            if sp is not None:
+                installed_names = {p.name.lower().replace("-", "_") for p in sp.iterdir()}
+                for probe in ("sympy", "reportlab", "weasyprint", "fpdf", "fpdf2"):
+                    if probe not in installed_names:
+                        missing_pkgs.append(probe)
+        else:
+            missing_pkgs = ["sympy", "reportlab", "weasyprint", "fpdf"]
+
+        self._cap_cache = {
+            "engine": "bubblewrap",
+            "py_pkgs": py_pkgs,
+            "missing_pkgs": missing_pkgs,
+            "pdf_tools": pdf_tools,
+            "cli_tools": cli_tools,
+            "missing_bins": missing_bins,
+            "latex_ok": any(t.startswith(("pdflatex", "xelatex", "lualatex")) for t in pdf_tools),
+        }
+        return self._cap_cache
 
     def mem_cap_label(self) -> str:
         if is_windows() or self.engine == "docker":
