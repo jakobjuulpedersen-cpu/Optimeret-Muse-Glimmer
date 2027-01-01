@@ -285,6 +285,14 @@ def execute_tool(backend: Any, name: str, args: dict[str, Any], *, allow_network
     raise ValueError(f"Unknown tool: {name}")
 
 
+def uploads_block_text(uploads: list[dict[str, Any]] | None) -> str:
+    """Format the per-chat upload listing separately so the static system prefix stays cacheable."""
+    if not uploads:
+        return ""
+    lines = [f"- /workspace/{u['path']} ({u['size']} B)" for u in uploads[:40]]
+    return "Uploaded files in /workspace/uploads/:\n" + "\n".join(lines)
+
+
 def system_prompt_for_mode(
     mode: str,
     workdir: str = "",
@@ -303,10 +311,8 @@ def system_prompt_for_mode(
         )
     if mode == "sandbox":
         net_note = "Online." if allow_network else "Offline."
-        upload_block = ""
-        if uploads:
-            lines = [f"- /workspace/{u['path']} ({u['size']} B)" for u in uploads[:40]]
-            upload_block = "\nUploaded files in /workspace/uploads/:\n" + "\n".join(lines) + "\n"
+        ub = uploads_block_text(uploads)
+        upload_block = ("\n" + ub + "\n") if ub else ""
 
         caps = capabilities or {}
         latex = "pdflatex" if caps.get("latex_ok") else "PdfPages"
@@ -318,9 +324,10 @@ def system_prompt_for_mode(
             "Build and test all deliverables. Script file processing instead of rereading chunks. "
 
             "Reply in the user's language.\n"
-            f"Python3, scipy, matplotlib, openpyxl, pytest, {latex}.\n{upload_block}"
+            f"Python3, scipy, matplotlib, openpyxl, pytest, {latex}.\n"
             + ("Skills: /opt/skills/<name>/SKILL.md\n" + index if index else "")
             + preferences
+            + upload_block
         )
     return (
         "You are Muse Glimmer 1.5 running locally with explicit opt-in access to the user's host PC directory:\n"

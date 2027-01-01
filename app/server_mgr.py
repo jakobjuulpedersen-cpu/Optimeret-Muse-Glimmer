@@ -585,11 +585,28 @@ def build_llama_env(runtime: dict[str, Any] | None = None) -> dict[str, str]:
     return env
 
 
+def kv_cache_dir() -> pathlib.Path:
+    return DATA_DIR / "kv_cache"
+
+
+def ensure_kv_cache_dir() -> pathlib.Path:
+    d = kv_cache_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
 def build_llama_cmd(profile: str, llama_port: int, ctx: int, runtime: dict[str, Any] | None = None, config: dict[str, Any] | None = None) -> list[str]:
     rt = runtime if runtime is not None else read_runtime()
     user_cfg = config if config is not None else read_config()
     p_cfg = PROFILES[profile]
     ngl = int(user_cfg.get("ngl", rt.get("ngl", 99)))
+    # Keep 512 MiB in-RAM prompt cache at <=16K ctx so compactions / subtasks /
+    # intent_spec calls do not force full 15-55s re-prefills of the active chat.
+    # Above 16K ctx keep --cache-ram 0 to preserve unified-RAM headroom.
+    use_ram_cache = int(ctx) <= 16384
+    is_foreign_win = os.name != "nt" and "\\" in str(rt.get("server_bin", ""))
+    kv_dir = kv_cache_dir()
+    use_slot_save = use_ram_cache and not is_foreign_win and kv_dir.is_dir()
     cmd = [
         str(rt["server_bin"]),
         "-m", str(rt["target_model"]),
@@ -599,8 +616,9 @@ def build_llama_cmd(profile: str, llama_port: int, ctx: int, runtime: dict[str, 
         "-b", "512",
         "-np", "1",
         "--ctx-checkpoints", "1",
-        "--cache-ram", "0",
-        "--no-cache-idle-slots",
+        "--cache-ram", "512" if use_ram_cache else "0",
+        *([] if use_ram_cache else ["--no-cache-idle-slots"]),
+        *(["--slot-save-path", str(kv_dir)] if use_slot_save else []),
         "--no-reasoning-preserve",
         "--no-warmup",
         "--no-slots",
@@ -625,6 +643,7 @@ def build_llama_cmd(profile: str, llama_port: int, ctx: int, runtime: dict[str, 
             "-ctkd", "f16",
             "-ctvd", "f16",
             "--spec-draft-n-max", str(p_cfg["dm"]),
+            "--spec-draft-p-min", "0.70",
             "--override-tensor-draft",
             "selector_predecessor.weight=CPU,selector_successor.weight=CPU",
         ]
@@ -695,10 +714,11 @@ def start_llama_server(
     stop_pid_file(SERVER_PID_FILE, wait_s=10.0)
     time.sleep(0.4)
 
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    ensure_kv_cache_dir()
     env = build_llama_env(rt)
     cmd = build_llama_cmd(profile, llama_port, ctx, runtime=rt)
 
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
     with open(SERVER_LOG_FILE, "a", encoding="utf-8") as lf:
         lf.write(f"\n=== START profile={profile} dm={p_cfg['dm']} ctx={ctx} port={llama_port} soa={rt.get('is_custom_rdna3_soa')} ===\n")
 

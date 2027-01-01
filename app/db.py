@@ -3,11 +3,16 @@ from __future__ import annotations
 
 import json
 import pathlib
+import re
 import sqlite3
 import threading
 import time
 import uuid
 from typing import Any
+
+
+def is_continuation(text: str) -> bool:
+    return bool(re.match(r"(?i)^(?:fort?sæt|continue|resume)\b", text.strip()))
 
 
 class ChatDB:
@@ -174,6 +179,37 @@ class ChatDB:
                 ).fetchall()
                 out["compactions"] = [dict(c) for c in comps]
             return out
+
+    def model_context(self, chat_id: str) -> dict[str, Any] | None:
+        """Read only the active prompt. UI history and manual compaction keep the full view."""
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM chats WHERE id=?", (chat_id,)).fetchone()
+            if row is None:
+                return None
+            chat = dict(row)
+            comp = self._conn.execute(
+                "SELECT * FROM compactions WHERE chat_id=? ORDER BY id DESC LIMIT 1", (chat_id,)
+            ).fetchone()
+            cut = comp["compacted_up_to_message_id"] if comp else 0
+            chat["compactions"] = [dict(comp)] if comp else []
+            rows = self._conn.execute(
+                """SELECT id, role, content, tool_calls_json, tool_call_id, tool_name, token_count
+                   FROM messages WHERE chat_id=? AND id>? ORDER BY id""", (chat_id, cut))
+            chat["messages"] = [self._row_to_msg(r) for r in rows]
+            chat["total_message_count"] = self._conn.execute(
+                "SELECT count(*) FROM messages WHERE chat_id=?", (chat_id,)
+            ).fetchone()[0] if cut else len(chat["messages"])
+            return chat
+
+    def last_request(self, chat_id: str) -> str:
+        with self._lock:
+            for row in self._conn.execute(
+                "SELECT content, meta_json FROM messages WHERE chat_id=? AND role='user' ORDER BY id DESC",
+                (chat_id,),
+            ):
+                if not json.loads(row["meta_json"] or "{}").get("auto_verify") and not is_continuation(row["content"]):
+                    return row["content"]
+        return ""
 
     @staticmethod
     def _row_to_msg(row: sqlite3.Row) -> dict[str, Any]:

@@ -337,27 +337,33 @@ def _grep_files_impl(
         try:
             if fp.stat().st_size > 2 * 1024 * 1024:
                 return False
-            lines = fp.read_text(encoding="utf-8", errors="ignore").splitlines()
+            from collections import deque
+            from itertools import islice
+            rel = prefix + str(fp.relative_to(root_real)).replace("\\", "/")
+            with fp.open(encoding="utf-8", errors="ignore") as stream:
+                # Match str.splitlines(), including embedded Unicode separators.
+                lines = (line for raw in stream for line in raw.splitlines())
+                window = deque(islice(lines, ctx_n + 1))
+                previous = deque(maxlen=ctx_n)
+                number = 0
+                while window:
+                    line = window.popleft()
+                    number += 1
+                    if rx.search(line):
+                        entry = {"path": rel, "line": number, "text": line[:260]}
+                        if previous:
+                            entry["before"] = list(previous)
+                        if window:
+                            entry["after"] = [s[:200] for s in window]
+                        matches.append(entry)
+                        if len(matches) >= cap:
+                            return True
+                    previous.append(line[:200])
+                    following = next(lines, None)
+                    if following is not None:
+                        window.append(following)
         except OSError:
             return False
-        rel = prefix + str(fp.relative_to(root_real)).replace("\\", "/")
-        for idx, line in enumerate(lines):
-            if rx.search(line):
-                entry: dict[str, Any] = {
-                    "path": rel,
-                    "line": idx + 1,
-                    "text": line[:260],
-                }
-                if ctx_n > 0:
-                    before = [lines[j][:200] for j in range(max(0, idx - ctx_n), idx)]
-                    after = [lines[j][:200] for j in range(idx + 1, min(len(lines), idx + 1 + ctx_n))]
-                    if before:
-                        entry["before"] = before
-                    if after:
-                        entry["after"] = after
-                matches.append(entry)
-                if len(matches) >= cap:
-                    return True
         return False
 
     if target.is_file():
@@ -752,6 +758,27 @@ class ChatSandbox:
             return False
         target.unlink()
         return True
+
+    def prompt_uploads(self) -> list[dict[str, Any]]:
+        """Match the first 40 displayed uploads without scanning outputs or temporary files."""
+        self.ensure_dirs()
+        ws = self.workspace_dir.resolve()
+        root = ws / "uploads"
+        if root.is_symlink():
+            return []
+        items = []
+        for cur, dirs, files in os.walk(root, followlinks=False):
+            dirs[:] = sorted(d for d in dirs if d not in (".muse_tmp", "__pycache__"))
+            for name in sorted(files):
+                fp = pathlib.Path(cur) / name
+                try:
+                    if not fp.is_symlink():
+                        items.append(_file_info(fp, ws))
+                except OSError:
+                    continue
+                if len(items) == 40:
+                    return items
+        return items
 
     def list_categorized(self) -> dict[str, Any]:
         self.ensure_dirs()

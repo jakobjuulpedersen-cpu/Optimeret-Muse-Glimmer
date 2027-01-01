@@ -155,7 +155,7 @@ def estimate_context_usage(
         "messages_tokens": msg_toks,
         "tools_tokens": tools_overhead_tokens,
         "active_message_count": len(active_msgs),
-        "total_message_count": len(msgs),
+        "total_message_count": chat.get("total_message_count", len(msgs)),
         "compacted_up_to_message_id": cut_id,
         "exact": all_exact,
         "latest_compaction": latest_comp,
