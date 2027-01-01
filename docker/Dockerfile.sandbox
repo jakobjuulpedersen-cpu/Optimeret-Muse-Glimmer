@@ -31,7 +31,9 @@ RUN pip install --no-cache-dir \
         matplotlib \
         pillow \
         pyyaml \
-        tabulate
+        tabulate \
+        ruff \
+        pytest
 
 # Non-root user matching --user 1000:1000 in app/sandbox.py
 RUN groupadd -g 1000 sandbox && useradd -u 1000 -g 1000 -m -d /workspace -s /bin/bash sandbox \

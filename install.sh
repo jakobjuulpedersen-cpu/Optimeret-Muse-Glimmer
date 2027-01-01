@@ -62,6 +62,7 @@ if [[ ! -x "${SB_VENV}/bin/python" ]]; then
     numpy scipy h5py pandas openpyxl pypdf pdfplumber \
     python-docx python-pptx matplotlib pillow pyyaml tabulate
 fi
+uv pip install --python "${SB_VENV}/bin/python" ruff pytest
 echo "    [OK] app/.venv og app/sandbox_venv klar"
 
 echo "==> Trin 3/6: Bygger eller henter llama-server"

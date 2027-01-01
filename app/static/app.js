@@ -1,6 +1,24 @@
-/* Zero-build Claude-inspired frontend for Muse Glimmer 1.5 (Fase 6: turn-state, live feedback, airlock) */
 (() => {
   const $ = (id) => document.getElementById(id);
+
+  // A family of damped responses, drawn once and reused on new conversations.
+  for (let i = 0; i < 19; i++) {
+    const line = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    const points = [];
+    for (let x = 0; x <= 710; x += 2) {
+      const t = (x - 340) / 110;
+      const y = 58 + 53 * Math.exp(-t*t*.51) * Math.sin(t * (3.3 + i*.035) + i*.14);
+      points.push(x + "," + y.toFixed(2));
+    }
+    line.setAttribute("d", "M" + points.join(" L"));
+    line.setAttribute("opacity", .28 + i*.035);
+    $("traces").append(line);
+  }
+  const emptyView = $("emptyState").cloneNode(true);
+  function showWelcome(box) {
+    box.replaceChildren(emptyView.cloneNode(true));
+    bindEmptyChips();
+  }
 
   const state = {
     chats: [],
@@ -178,9 +196,98 @@
     return res.json();
   }
 
+  function libraryButton(parent, label, action) {
+    const button = document.createElement("button");
+    button.textContent = label;
+    button.onclick = async () => {
+      button.disabled = true;
+      try { await action(); } catch (e) { toast(e.message); }
+      finally { button.disabled = false; }
+    };
+    parent.append(button);
+  }
+
+  function libraryItem(list, title, preview) {
+    const row = document.createElement("details");
+    const heading = document.createElement("summary");
+    heading.textContent = title;
+    const text = document.createElement("pre");
+    text.textContent = preview;
+    row.append(heading, text);
+    list.append(row);
+    return row;
+  }
+
+  async function loadSkills() {
+    const {skills, staging} = await api("/api/skills");
+    const list = $("skillsList");
+    list.replaceChildren();
+    for (const draft of staging) {
+      const row = libraryItem(list, (draft.test_passed ? "Bestået · " : "Fejl · ") + draft.name,
+        [draft.skill_md, ...Object.values(draft.script_sources || {}), draft.test_code, draft.test_output].join("\n\n"));
+      for (const action of draft.test_passed ? ["approve", "reject"] : ["reject"]) {
+        libraryButton(row, action === "approve" ? "Godkend" : "Afvis", async () => {
+          if (action === "approve" && skills.some(s => s.name === draft.name) &&
+              !confirm("Erstat den eksisterende skill?")) return;
+          await api("/api/skills/staging/" + draft.id + "/" + action, {method: "POST", body: "{}"});
+          await loadSkills();
+        });
+      }
+    }
+    for (const skill of skills) {
+      const row = libraryItem(list, skill.name + (skill.enabled ? "" : " · fra"), skill.content_preview);
+      libraryButton(row, skill.enabled ? "Deaktivér" : "Aktivér", async () => {
+        await api("/api/skills/" + skill.name, {method: "PATCH", body: JSON.stringify({enabled: !skill.enabled})});
+        await loadSkills();
+      });
+    }
+  }
+  $("skillsPanel").ontoggle = () => {
+    if ($("skillsPanel").open) loadSkills().catch(e => toast(e.message));
+  };
+
+  async function loadNotes() {
+    const query = $("noteSearch").value.trim();
+    const {notes} = await api("/api/memory" + (query ? "/search?q=" + encodeURIComponent(query) : ""));
+    const list = $("notesList");
+    list.replaceChildren();
+    for (const note of notes) {
+      const row = libraryItem(list, (note.pinned ? "★ " : "") + note.title, note.content);
+      async function change(method, body) {
+        await api("/api/memory/" + note.id, {method, body: JSON.stringify(body)});
+        await loadNotes();
+      }
+      libraryButton(row, note.pinned ? "Frigør" : "Fastgør", () => change("PATCH", {pinned: !note.pinned}));
+      libraryButton(row, "Redigér", async () => {
+        const title = prompt("Titel", note.title);
+        if (!title) return;
+        const content = prompt("Indhold", note.content);
+        if (content) await change("PATCH", {title, content});
+      });
+      libraryButton(row, "Slet", async () => {
+        if (confirm("Slet denne note?")) await change("DELETE");
+      });
+    }
+  }
+  $("notesPanel").ontoggle = () => {
+    if ($("notesPanel").open) loadNotes().catch(e => toast(e.message));
+  };
+  $("noteSearch").oninput = () => loadNotes().catch(e => toast(e.message));
+  libraryButton($("noteActions"), "Ny note", async () => {
+    const title = prompt("Titel");
+    if (!title) return;
+    const content = prompt("Indhold");
+    if (!content) return;
+    await api("/api/memory", {method: "POST", body: JSON.stringify({title, content})});
+    $("noteSearch").value = "";
+    await loadNotes();
+  });
+
   // ===== Live Turn State & Stopwatch (Fase 6 Del 2) =====
   function startTurnUI(turnId = null) {
     state.streaming = true;
+    $("roundCount").textContent = "";
+    $("newChatBtn").disabled = true;
     state.activeTurnId = turnId;
     state.turnStartedAt = Date.now();
     state.phaseStartedAt = Date.now();
@@ -218,6 +325,7 @@
 
   function endTurnUI() {
     state.streaming = false;
+    $("newChatBtn").disabled = false;
     state.activeTurnId = null;
     if (state.stopwatchTimer) { clearInterval(state.stopwatchTimer); state.stopwatchTimer = null; }
     $("liveStatusBar").classList.add("hidden");
@@ -546,8 +654,10 @@
       for (const c of items) {
         const row = document.createElement("div");
         row.className = "chat-item" + (c.id === state.activeChatId ? " active" : "");
-        row.innerHTML = `<span class="chat-item-title">${escHtml(c.title)}</span><span class="chat-item-actions"><button class="mini-btn" data-act="pin" title="${c.pinned ? "Frigør" : "Fastgør"}">${c.pinned ? "★" : "☆"}</button><button class="mini-btn" data-act="arch" title="${c.archived ? "Gendan" : "Arkivér"}">▢</button><button class="mini-btn" data-act="del" title="Slet">✕</button></span>`;
+        row.innerHTML = `<button type="button" class="chat-item-title">${escHtml(c.title)}</button><span class="chat-item-actions"><button class="mini-btn" data-act="pin" title="${c.pinned ? "Frigør" : "Fastgør"}">${c.pinned ? "★" : "☆"}</button><button class="mini-btn" data-act="arch" title="${c.archived ? "Gendan" : "Arkivér"}">▢</button><button class="mini-btn" data-act="del" title="Slet">✕</button></span>`;
+        if (c.running) row.classList.add("running");
         row.addEventListener("click", (ev) => {
+          if (state.streaming) { toast("Stop den aktuelle opgave før du skifter samtale."); return; }
           const btn = ev.target.closest(".mini-btn");
           if (btn) { ev.stopPropagation(); handleChatAction(c, btn.dataset.act); }
           else openChat(c.id);
@@ -588,6 +698,7 @@
     await loadChats();
     renderActiveChat();
     applyModeUI(chat.mode);
+    if (mobile.matches) $("sidebar").classList.add("collapsed");
     if (chat.sandbox) renderSandboxPane(chat.sandbox);
     updateContextIndicator({ total_tokens: 0, max_context_tokens: chat.max_context_tokens, physical_ctx: state.physicalCtx, auto_compact_enabled: chat.auto_compact_enabled, mid_stream_compact_enabled: chat.mid_stream_compact_enabled, auto_compact_threshold: chat.auto_compact_threshold, keep_recent_turns: chat.keep_recent_turns });
     return chat;
@@ -595,6 +706,7 @@
 
   async function openChat(id) {
     const chat = await api(`/api/chats/${id}`);
+    if (mobile.matches) $("sidebar").classList.add("collapsed");
     state.activeChatId = chat.id;
     state.activeChat = chat;
     clearViewer();
@@ -604,7 +716,41 @@
     $("effortSelect").value = chat.reasoning_effort || "low";
     $("workdirInput").value = chat.workdir || state.defaultWorkdir;
     if (chat.context_usage) updateContextIndicator(chat.context_usage);
+    if (chat.active_turn && !state.streaming) followTurn(id, chat.active_turn);
+    if (!chat.active_turn && chat.last_turn?.event === "turn_error")
+      showFailure($("messages"), chat.last_turn.error);
     if (chat.sandbox) renderSandboxPane(chat.sandbox);
+  }
+
+  async function followTurn(id, active) {
+    startTurnUI(active.turn_id);
+    state.turnStartedAt = Date.now() - active.total_elapsed_s * 1000;
+    try {
+      while (state.activeChatId === id && state.activeTurnId === active.turn_id) {
+        const {turn} = await api("/api/chats/" + id + "/progress");
+        if (!turn || turn.turn_id !== active.turn_id) {
+          endTurnUI();
+          await openChat(id);
+          await loadChats();
+          return;
+        }
+        $("roundCount").textContent = turn.round ? "Trin " + turn.round : "";
+        setLivePhase(turn.phase, turn.detail, turn.phase_elapsed_s);
+        await new Promise(resolve => setTimeout(resolve, 2000));
+      }
+    } catch (e) {
+      endTurnUI();
+      toast(e.message);
+    }
+  }
+
+  function showFailure(target, message) {
+    const notice = document.createElement("p");
+    notice.className = "turn-failure";
+    notice.setAttribute("role", "alert");
+    notice.textContent = message || "Opgaven blev afbrudt.";
+    target.append(notice);
+    scrollBottom();
   }
 
   function applyModeUI(mode) {
@@ -615,6 +761,7 @@
     $("chatControls").classList.toggle("hidden", mode !== "chat");
     $("resetSandboxBtn").classList.toggle("hidden", mode !== "sandbox");
     $("composerUploadBtn").classList.toggle("hidden", mode !== "sandbox");
+    if (mode === "host") settings(true);
     const envEl = $("statEnv");
     if (mode === "sandbox") { envEl.textContent = "Sandkasse"; envEl.className = "stat-item stat-env safe"; }
     else if (mode === "host") { envEl.textContent = "Host PC"; envEl.className = "stat-item stat-env danger"; }
@@ -628,8 +775,7 @@
     if (!chat) {
       $("chatTitleInput").value = "Ny chat";
       $("expiredNotice").classList.add("hidden");
-      box.innerHTML = `<div class="empty-state"><h1>Muse Glimmer 1.5</h1><p>Kører 100 % lokalt på Radeon 780M · IQ2_XS + DFlash-2 SoA · NumPy/SciPy/MATLAB airlock</p><div class="empty-chips"><button class="chip" data-prompt="Skriv og test et kort Python-script der benchmarker matrix-multiplikation i /workspace og eksporter resultatet til /workspace/outputs/.">Test Python i sandkasse</button><button class="chip" data-prompt="Skriv en C++20 ring-buffer med percentile()-metode og <cassert>-tests, kompiler med g++ -std=c++20 og kør den.">Skriv &amp; kør C++20</button><button class="chip" data-prompt="Forklar kort forskellen på cache-line coalescing og bank conflicts på RDNA3.">Forklar RDNA3-hukommelse</button></div></div>`;
-      bindEmptyChips();
+      showWelcome(box);
       return;
     }
     $("chatTitleInput").value = chat.title;
@@ -637,11 +783,13 @@
     const compByMsg = {};
     for (const c of chat.compactions || []) compByMsg[c.compacted_up_to_message_id] = c;
     if (!msgs.length) {
-      box.innerHTML = `<div class="empty-state"><h1>${escHtml(chat.title)}</h1><p>Start samtalen nedenfor — eller træk filer ind til sandkassen.</p></div>`;
+      showWelcome(box);
       return;
     }
     for (const m of msgs) {
-      if (m.role === "user") {
+      if (m.role === "user" && m.meta?.auto_verify) {
+        box.appendChild(makeThinkingCard(m.content, false, "Automatisk kontrol fandt fejl").el);
+      } else if (m.role === "user") {
         const div = document.createElement("div"); div.className = "msg-user"; div.textContent = m.content;
         box.appendChild(div);
       } else if (m.role === "assistant") {
@@ -681,10 +829,19 @@
     scrollBottom();
   }
 
-  function scrollBottom() { $("messagesWrap").scrollTop = $("messagesWrap").scrollHeight; }
+  let scrollPending = false;
+  function scrollBottom() {
+    if (scrollPending) return;
+    scrollPending = true;
+    requestAnimationFrame(() => {
+      scrollPending = false;
+      const wrap = $("messagesWrap");
+      wrap.scrollTop = wrap.scrollHeight;
+    });
+  }
   function bindEmptyChips() {
     document.querySelectorAll(".chip").forEach((ch) => {
-      ch.addEventListener("click", () => { $("promptInput").value = ch.dataset.prompt || ""; sendMessage(); });
+      ch.addEventListener("click", () => { $("promptInput").value = ch.dataset.prompt || ""; $("promptInput").focus(); });
     });
   }
 
@@ -791,8 +948,8 @@
     const thinkSteps = {}; // step -> {el, body, sum, text}
     const contentSteps = {}; // step -> {el, text}
     const toolCards = {}; // tc_id -> {el, sum, pre, name, env}
-    let lastMetaStats = null;
     let sawTerminal = false;
+    const background = mode === "sandbox" && $("backgroundToggle").checked;
 
     const getOrMakeThink = (step) => {
       if (!thinkSteps[step]) {
@@ -821,6 +978,7 @@
         body: JSON.stringify({
           chat_id: chatId,
           message: text,
+          background,
           mode,
           reasoning_effort: $("effortSelect").value,
           workdir: $("workdirInput").value || state.defaultWorkdir,
@@ -853,6 +1011,8 @@
           if (evName === "meta") {
             $("chatTitleInput").value = ev.title || $("chatTitleInput").value;
             loadChats();
+          } else if (evName === "round") {
+            $("roundCount").textContent = "Trin " + ev.number;
           } else if (evName === "phase" || evName === "heartbeat") {
             setLivePhase(ev.phase, ev.detail, ev.phase_elapsed_s);
           } else if (evName === "compacting") {
@@ -883,6 +1043,63 @@
             scrollBottom();
           } else if (evName === "context_usage") {
             updateContextIndicator(ev);
+          } else if (evName === "spec_inferred") {
+            const det = document.createElement("details");
+            det.className = "think-card";
+            const sum = document.createElement("summary");
+            sum.textContent = `Forstået opgave & antagelser (${Math.round(ev.latency_ms || 0)} ms)`;
+            const body = document.createElement("div");
+            body.className = "think-body";
+            const lines = [];
+            if (ev.inferred_goal) lines.push(`Mål: ${ev.inferred_goal}`);
+            if (Array.isArray(ev.architecture_defaults) && ev.architecture_defaults.length) lines.push(`Standardvalg: ${ev.architecture_defaults.join(" · ")}`);
+            if (Array.isArray(ev.edge_cases_and_checks) && ev.edge_cases_and_checks.length) lines.push(`Checks: ${ev.edge_cases_and_checks.join(" · ")}`);
+            if (Array.isArray(ev.explicit_constraints) && ev.explicit_constraints.length) lines.push(`Strenge krav: ${ev.explicit_constraints.join(" · ")}`);
+            if (Array.isArray(ev.assumptions) && ev.assumptions.length) lines.push(`Antagelser: ${ev.assumptions.join(" · ")}`);
+            body.textContent = lines.join("\n");
+            const litBtn = document.createElement("button");
+            litBtn.className = "pill-btn sm";
+            litBtn.textContent = "Kør bogstaveligt i stedet (/literal)";
+            litBtn.style.marginTop = "6px";
+            litBtn.addEventListener("click", () => {
+              $("promptInput").value = `/literal ${ev.raw_prompt || ""}`;
+              $("promptInput").focus();
+            });
+            body.appendChild(document.createElement("br"));
+            body.appendChild(litBtn);
+            det.appendChild(sum); det.appendChild(body);
+            timelineEl.appendChild(det);
+            scrollBottom();
+          } else if (evName === "plan_updated") {
+            let pCard = timelineEl.querySelector(".plan-card");
+            if (!pCard) {
+              pCard = document.createElement("details");
+              pCard.className = "think-card plan-card";
+              pCard.open = true;
+              const s = document.createElement("summary");
+              s.textContent = "Arbejdsplan (.muse_plan.md)";
+              const b = document.createElement("div");
+              b.className = "think-body";
+              pCard.appendChild(s); pCard.appendChild(b);
+              timelineEl.prepend(pCard);
+            }
+            const icon = { done: "☑", in_progress: "◐", failed: "✖", skipped: "⊘", pending: "☐" };
+            pCard.querySelector(".think-body").textContent = (ev.steps || []).map((st) => `${icon[st.status] || "☐"} ${st.title} (${st.status})`).join("\n");
+          } else if (evName === "verify_result") {
+            const det = document.createElement("details");
+            det.className = "think-card";
+            det.open = !ev.ok;
+            const sum = document.createElement("summary");
+            sum.textContent = ev.ok
+              ? `Auto-verifikation: OK (${(ev.checked_files || []).length} filer)`
+              : ev.attempt >= ev.max_attempts ? "Slutkontrollen fandt stadig fejl"
+              : `Auto-verifikation fandt fejl (forsøg ${ev.attempt}/${ev.max_attempts}) — retter…`;
+            const body = document.createElement("div");
+            body.className = "think-body";
+            body.textContent = ev.ok ? (ev.checked_files || []).join(", ") : (ev.failures || []).join("\n");
+            det.appendChild(sum); det.appendChild(body);
+            timelineEl.appendChild(det);
+            scrollBottom();
           } else if (evName === "step_thinking_start") {
             getOrMakeThink(ev.step ?? 0);
             scrollBottom();
@@ -901,10 +1118,12 @@
           } else if (evName === "content") {
             const sc = getOrMakeContent(ev.step ?? 0);
             sc.text += ev.delta || "";
-            sc.el.innerHTML = renderMarkdown(sc.text);
-            scrollBottom();
+            if (!sc.frame) sc.frame = requestAnimationFrame(() => {
+              sc.frame = null;
+              sc.el.innerHTML = renderMarkdown(sc.text);
+              scrollBottom();
+            });
           } else if (evName === "stats") {
-            lastMetaStats = ev;
             if (ev.tok_s > 0) {
               const sNow = Number(ev.tok_s).toFixed(1).replace(".", ",");
               if (ev.live && ev.avg_tok_s > 0) {
@@ -950,21 +1169,29 @@
           } else if (evName === "turn_done" || evName === "turn_aborted" || evName === "turn_error") {
             sawTerminal = true;
             if (evName === "turn_aborted") toast("Stoppet");
-            if (evName === "turn_error") toast(`Fejl: ${ev.error || "ukendt fejl"}`, 6000);
+            if (evName === "turn_error") showFailure(timelineEl, ev.error);
             endTurnUI();
           }
         }
       }
-      if (!sawTerminal && lastMetaStats && lastMetaStats.tok_s) {
+      if (!sawTerminal && !background) {
         // Fallback cleanup if TCP stream closed abruptly without terminal event
-        toast("Forbindelsen blev afbrudt før afslutning.", 4000);
+        showFailure(timelineEl, "Forbindelsen blev afbrudt. Åbn samtalen igen for at se status.");
       }
     } catch (e) {
       toast(`Stream-fejl: ${e.message}`, 5000);
     } finally {
       endTurnUI();
+      if (!sawTerminal && background && state.activeChatId === chatId) {
+        try {
+          await openChat(chatId);
+        } catch {
+          showFailure(timelineEl, "Kunne ikke hente status. Åbn samtalen igen, når forbindelsen er tilbage.");
+        }
+      }
       refreshStatus();
       if (state.activeChatId) refreshFiles();
+      loadChats();
     }
   }
 
@@ -1003,7 +1230,12 @@
       $("profileSelect").value = state.profile;
       if ($("ctxPopover").classList.contains("hidden")) renderSnapSlider(state.physicalCtx);
       $("autoRunToggle").checked = !!s.sandbox_auto_run;
+      $("backgroundToggle").disabled = !!s.sandbox_allow_network || !s.sandbox_auto_run;
+      if ($("backgroundToggle").disabled) $("backgroundToggle").checked = false;
+      if ($("autoSpecToggle")) $("autoSpecToggle").checked = s.auto_spec_enabled !== false;
+      if ($("autoVerifyToggle")) $("autoVerifyToggle").checked = s.auto_verify_enabled !== false;
       $("netToggle").checked = !!s.sandbox_allow_network;
+      $("settingsBtn").textContent = s.sandbox_allow_network ? "Netværk aktivt" : "Indstillinger";
       $("netAutoWrap").classList.toggle("hidden", !s.sandbox_allow_network);
       $("netAutoToggle").checked = !!s.sandbox_auto_approve_net_cmd;
       $("hostRoToggle").checked = !!s.host_auto_approve_ro;
@@ -1014,8 +1246,8 @@
       const sbBadge = document.querySelector("#sandboxControls .env-badge");
       if (sbBadge && s.sandbox_engine) {
         sbBadge.textContent = s.sandbox_engine === "docker"
-          ? "Isoleret Airlock · Docker (ro-root, 768M, no-swap) · 0 host-adgang"
-          : "Isoleret Airlock · bwrap + Python 3.12 · 0 host-adgang";
+          ? "Docker · 768 MiB"
+          : "Bubblewrap · Python 3.12";
       }
     } catch (_) {}
   }
@@ -1127,6 +1359,24 @@
   $("searchInput").addEventListener("input", (ev) => { state.search = ev.target.value; loadChats(); });
   $("tabActive").addEventListener("click", () => { state.archivedView = false; $("tabActive").classList.add("active"); $("tabArchived").classList.remove("active"); loadChats(); });
   $("tabArchived").addEventListener("click", () => { state.archivedView = true; $("tabArchived").classList.add("active"); $("tabActive").classList.remove("active"); loadChats(); });
+  const mobile = matchMedia("(max-width: 980px)");
+  function fitSidebar() { $("sidebar").classList.toggle("collapsed", mobile.matches); }
+  fitSidebar();
+  mobile.addEventListener("change", fitSidebar);
+  $("mainPane").addEventListener("pointerdown", ev => {
+    if (mobile.matches && !ev.target.closest("#sidebarToggle")) $("sidebar").classList.add("collapsed");
+  });
+  function settings(open) {
+    $("envStrip").hidden = !open;
+    $("settingsBtn").setAttribute("aria-expanded", String(open));
+  }
+  $("settingsBtn").onclick = () => settings($("envStrip").hidden);
+  document.addEventListener("keydown", e => {
+    if (e.key === "Escape") {
+      settings(false);
+      if (mobile.matches) $("sidebar").classList.add("collapsed");
+    }
+  });
   $("sidebarToggle").addEventListener("click", () => $("sidebar").classList.toggle("collapsed"));
   $("filesToggle").addEventListener("click", () => { $("artifactPane").classList.toggle("hidden"); if (!$("artifactPane").classList.contains("hidden")) refreshFiles(); });
   $("closePaneBtn").addEventListener("click", () => $("artifactPane").classList.add("hidden"));
@@ -1145,6 +1395,7 @@
   });
   document.querySelectorAll(".mode-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
+      if (state.streaming) return;
       const m = btn.dataset.mode;
       applyModeUI(m);
       if (state.activeChatId) await api(`/api/chats/${state.activeChatId}`, { method: "PATCH", body: JSON.stringify({ mode: m }) });
@@ -1160,6 +1411,8 @@
     toast(`Host-mappe sat til ${wd}`);
   });
   $("autoRunToggle").addEventListener("change", (ev) => api("/api/sandbox/settings", { method: "POST", body: JSON.stringify({ auto_run: ev.target.checked }) }));
+  if ($("autoSpecToggle")) $("autoSpecToggle").addEventListener("change", (ev) => api("/api/sandbox/settings", { method: "POST", body: JSON.stringify({ auto_spec_enabled: ev.target.checked }) }));
+  if ($("autoVerifyToggle")) $("autoVerifyToggle").addEventListener("change", (ev) => api("/api/sandbox/settings", { method: "POST", body: JSON.stringify({ auto_verify_enabled: ev.target.checked }) }));
   $("netToggle").addEventListener("change", async (ev) => {
     const allow = ev.target.checked;
     await api("/api/sandbox/settings", { method: "POST", body: JSON.stringify({ allow_network: allow }) });

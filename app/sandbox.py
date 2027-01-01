@@ -37,13 +37,17 @@ MAX_WORKSPACE_BYTES = 512 * 1024 * 1024  # 512 MiB per chat sandbox
 MAX_OUTPUT_CHARS = 32 * 1024
 DEFAULT_CMD_TIMEOUT_S = 45
 
-# Virtual address space raised to 3 GiB so NumPy/SciPy/OpenBLAS/g++ never crash on virtual reservation;
-# paired with rootless systemd-run --user MemoryMax=768M physical RAM cap on Linux, or --memory=768m in Docker.
+# Virtual address space raised to 3 GiB so NumPy/SciPy/OpenBLAS/g++ never crash on virtual reservation.
+# Linux bwrap uses soft+hard rootless cgroup limits (MemoryHigh=1024M, MemoryMax=1536M, MemorySwapMax=256M)
+# paired with oom_score_adj=900; Windows Docker stays capped at 768m (matching .wslconfig memory=1024MB).
 MAX_CMD_RLIMIT_AS_BYTES = 3 * 1024 * 1024 * 1024
-MAX_CMD_PHYS_MEM = "768M"
+MAX_CMD_PHYS_HIGH = "1024M"
+MAX_CMD_PHYS_MEM = "1536M"
+MAX_CMD_PHYS_SWAP = "256M"
 MAX_CMD_DOCKER_MEM = "768m"
 MAX_CMD_FSIZE_BYTES = 128 * 1024 * 1024
 MAX_CMD_CPU_S = 45
+SKILLS_ROOT = DATA_DIR / "skills"
 
 _SAFE_CHAT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg"}
@@ -161,7 +165,8 @@ def _read_file_impl(root: pathlib.Path, rel_path: str, max_bytes: int = MAX_READ
         raise IsADirectoryError(f"Not a regular file: {rel_path}")
     size = target.stat().st_size
     ext = target.suffix.lower()
-    data = target.read_bytes()[:max_bytes]
+    with target.open("rb") as stream:
+        data = stream.read(max_bytes)
     try:
         text = data.decode("utf-8")
         binary = False
@@ -215,6 +220,249 @@ def _search_files_impl(root: pathlib.Path, pattern: str, rel_path: str = ".") ->
     return {"pattern": pattern, "matches": matches, "truncated": False}
 
 
+def _lint_file(fp: pathlib.Path) -> dict[str, Any] | None:
+    """Fast post-edit syntax/lint validation with line numbers and concrete fix hints."""
+    ext = fp.suffix.lower()
+    if ext == ".py":
+        import py_compile
+        try:
+            py_compile.compile(str(fp), doraise=True)
+        except py_compile.PyCompileError as e:
+            err = e.exc_value
+            ln = getattr(err, "lineno", None)
+            msg = getattr(err, "msg", str(e))
+            hint = f"Syntaksfejl linje {ln}: {msg}. Ret syntaksen og tjek parenteser/indrykning." if ln else f"Syntaksfejl: {msg}"
+            return {"ok": False, "checker": "py_compile", "issues": [hint]}
+        ruff_bin = SANDBOX_VENV_DIR / ("Scripts/ruff.exe" if is_windows() else "bin/ruff")
+        ruff_exe = str(ruff_bin) if ruff_bin.exists() else shutil.which("ruff")
+        if ruff_exe:
+            try:
+                r = subprocess.run(
+                    [ruff_exe, "check", "--no-cache", "--output-format", "concise", "--select", "E9,F63,F7,F82,F401,F841,E711,E712", str(fp)],
+                    capture_output=True, text=True, timeout=5,
+                )
+                if r.returncode != 0:
+                    lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip() and not ln.startswith("Found ")]
+                    issues = [ln.replace(str(fp), fp.name) for ln in lines[:12]]
+                    if issues:
+                        return {"ok": False, "checker": "ruff", "issues": issues, "hint": "Ret rapporterede fejl (F82/E9 er runtime-fejl)."}
+            except Exception:
+                pass
+        return {"ok": True, "checker": "py_compile+ruff" if ruff_exe else "py_compile"}
+
+    if ext == ".json":
+        try:
+            json.loads(fp.read_text(encoding="utf-8"))
+            return {"ok": True, "checker": "json"}
+        except json.JSONDecodeError as je:
+            return {"ok": False, "checker": "json", "issues": [f"JSON-fejl linje {je.lineno}, kolonne {je.colno}: {je.msg}. Tjek kommaer og anførselstegn."]}
+
+    if ext in (".yaml", ".yml"):
+        raw = fp.read_text(encoding="utf-8")
+        try:
+            import yaml  # type: ignore
+            yaml.safe_load(raw)
+            return {"ok": True, "checker": "yaml"}
+        except ImportError:
+            py_exe = SANDBOX_VENV_DIR / ("Scripts/python.exe" if is_windows() else "bin/python3")
+            if py_exe.exists():
+                try:
+                    r = subprocess.run(
+                        [str(py_exe), "-c", "import sys, yaml; yaml.safe_load(open(sys.argv[1], encoding='utf-8'))", str(fp)],
+                        capture_output=True, text=True, timeout=5,
+                    )
+                    if r.returncode == 0:
+                        return {"ok": True, "checker": "yaml"}
+                    msg = (r.stderr or r.stdout).strip().splitlines()[-1][:220]
+                    return {"ok": False, "checker": "yaml", "issues": [f"YAML-fejl: {msg}"]}
+                except Exception:
+                    return None
+        except Exception as ye:
+            return {"ok": False, "checker": "yaml", "issues": [f"YAML-fejl: {ye}"]}
+    return None
+
+
+def _closest_line_hint(text: str, needle: str) -> str:
+    target_first = next((ln.strip() for ln in needle.splitlines() if ln.strip()), "")
+    if not target_first:
+        return ""
+    best_ln, best_ratio, best_txt = 0, 0.0, ""
+    for idx, line in enumerate(text.splitlines(), 1):
+        s = line.strip()
+        if not s:
+            continue
+        r = difflib.SequenceMatcher(None, target_first, s).ratio()
+        if r > best_ratio:
+            best_ratio, best_ln, best_txt = r, idx, line.rstrip()[:120]
+    if best_ratio >= 0.45:
+        return f" Nærmeste linje er {best_ln}: {best_txt!r}"
+    return ""
+
+
+def _resolve_read_root(workspace_root: pathlib.Path, rel_path: str) -> tuple[pathlib.Path, str, bool]:
+    """Allows read-only access to /opt/skills/* mapped to SKILLS_ROOT, else confines to workspace_root."""
+    raw = (rel_path or ".").strip()
+    if raw == "/opt/skills" or raw.startswith("/opt/skills/"):
+        sub = raw[len("/opt/skills") :].lstrip("/") or "."
+        SKILLS_ROOT.mkdir(parents=True, exist_ok=True)
+        return SKILLS_ROOT, sub, True
+    return workspace_root, raw, False
+
+
+def _grep_files_impl(
+    root: pathlib.Path,
+    pattern: str,
+    rel_path: str = ".",
+    *,
+    glob_pat: str = "",
+    context_lines: int = 1,
+    max_matches: int = 50,
+    prefix: str = "",
+) -> dict[str, Any]:
+    import fnmatch
+    target = _resolve_confined(root, rel_path)
+    if not pattern:
+        raise ValueError("Empty search pattern")
+    rx = re.compile(pattern, re.IGNORECASE)
+    ctx_n = max(0, min(int(context_lines), 3))
+    cap = max(1, min(int(max_matches), 50))
+    matches: list[dict[str, Any]] = []
+    root_real = pathlib.Path(os.path.realpath(root))
+
+    def _scan_file(fp: pathlib.Path) -> bool:
+        if fp.is_symlink():
+            return False
+        if glob_pat and not fnmatch.fnmatch(fp.name, glob_pat):
+            return False
+        try:
+            if fp.stat().st_size > 2 * 1024 * 1024:
+                return False
+            lines = fp.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except OSError:
+            return False
+        rel = prefix + str(fp.relative_to(root_real)).replace("\\", "/")
+        for idx, line in enumerate(lines):
+            if rx.search(line):
+                entry: dict[str, Any] = {
+                    "path": rel,
+                    "line": idx + 1,
+                    "text": line[:260],
+                }
+                if ctx_n > 0:
+                    before = [lines[j][:200] for j in range(max(0, idx - ctx_n), idx)]
+                    after = [lines[j][:200] for j in range(idx + 1, min(len(lines), idx + 1 + ctx_n))]
+                    if before:
+                        entry["before"] = before
+                    if after:
+                        entry["after"] = after
+                matches.append(entry)
+                if len(matches) >= cap:
+                    return True
+        return False
+
+    if target.is_file():
+        trunc = _scan_file(target)
+        return {"pattern": pattern, "match_count": len(matches), "matches": matches, "truncated": trunc}
+
+    for cur_root, dirs, files in os.walk(target, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d not in (".git", ".venv", "__pycache__", "node_modules"))
+        for fn in sorted(files):
+            if _scan_file(pathlib.Path(cur_root) / fn):
+                return {"pattern": pattern, "match_count": len(matches), "matches": matches, "truncated": True}
+    return {"pattern": pattern, "match_count": len(matches), "matches": matches, "truncated": False}
+
+
+def _find_files_impl(
+    root: pathlib.Path,
+    pattern: str = "*",
+    rel_path: str = ".",
+    *,
+    max_results: int = 100,
+    prefix: str = "",
+) -> dict[str, Any]:
+    import fnmatch
+    target = _resolve_confined(root, rel_path)
+    root_real = pathlib.Path(os.path.realpath(root))
+    pat = (pattern or "*").strip()
+    cap = max(1, min(int(max_results), 100))
+    found: list[dict[str, Any]] = []
+    truncated = False
+    for cur_root, dirs, files in os.walk(target, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d not in (".git", ".venv", "__pycache__", "node_modules"))
+        for fn in sorted(files):
+            fp = pathlib.Path(cur_root) / fn
+            if fp.is_symlink():
+                continue
+            rel = str(fp.relative_to(root_real)).replace("\\", "/")
+            if pat == "*" or fnmatch.fnmatch(fn, pat) or fnmatch.fnmatch(rel, pat) or (pat.lower() in rel.lower()):
+                try:
+                    sz = fp.lstat().st_size
+                except OSError:
+                    sz = 0
+                found.append({"path": prefix + rel, "size": sz})
+                if len(found) >= cap:
+                    truncated = True
+                    break
+        if truncated:
+            break
+    return {"pattern": pat, "count": len(found), "files": found, "truncated": truncated}
+
+
+def _edit_file_impl(
+    root: pathlib.Path, rel_path: str, old_text: str, new_text: str, *, enforce_quota: bool = False
+) -> dict[str, Any]:
+    if not old_text:
+        raise ValueError("old_text must not be empty")
+    target = _resolve_confined(root, rel_path)
+    if target.is_symlink():
+        raise ValueError("Refusing to edit symlink")
+    if not target.is_file():
+        raise FileNotFoundError(f"File not found: {rel_path}")
+    cur = target.read_text(encoding="utf-8")
+    count = cur.count(old_text)
+    if count == 0:
+        hint = _closest_line_hint(cur, old_text)
+        raise ValueError(f"old_text not found in {rel_path}.{hint}")
+    if count > 1:
+        hit_lines: list[int] = []
+        pos = 0
+        while True:
+            idx = cur.find(old_text, pos)
+            if idx == -1:
+                break
+            hit_lines.append(cur.count("\n", 0, idx) + 1)
+            pos = idx + max(1, len(old_text))
+        raise ValueError(
+            f"old_text matched {count} times in {rel_path} at lines {hit_lines}; include more surrounding lines for a unique match."
+        )
+    idx = cur.index(old_text)
+    start_ln = cur.count("\n", 0, idx) + 1
+    end_ln = start_ln + new_text.count("\n")
+    updated = cur[:idx] + new_text + cur[idx + len(old_text) :]
+    raw_bytes = updated.encode("utf-8")
+    if len(raw_bytes) > MAX_WRITE_BYTES:
+        raise ValueError(f"File too large ({len(raw_bytes)} > {MAX_WRITE_BYTES} bytes)")
+    if enforce_quota and (_dir_size(root) - len(cur.encode("utf-8")) + len(raw_bytes) > MAX_WORKSPACE_BYTES):
+        raise ValueError(f"Sandbox workspace quota exceeded ({MAX_WORKSPACE_BYTES // (1024 * 1024)} MiB)")
+    target.write_bytes(raw_bytes)
+    rel = str(target.relative_to(pathlib.Path(os.path.realpath(root)))).replace("\\", "/")
+    diff_lines = make_unified_diff(cur, updated, rel).splitlines()
+    short_diff = "\n".join(diff_lines[:24])
+    if len(diff_lines) > 24:
+        short_diff += f"\n... ({len(diff_lines) - 24} more diff lines)"
+    out: dict[str, Any] = {
+        "path": rel,
+        "action": "edited",
+        "lines_changed": f"{start_ln}-{end_ln}",
+        "diff": short_diff,
+        "status": "ok",
+    }
+    lint = _lint_file(target)
+    if lint is not None:
+        out["lint"] = lint
+    return out
+
+
 def _write_file_impl(root: pathlib.Path, rel_path: str, content: str, *, enforce_quota: bool = False) -> dict[str, Any]:
     raw_bytes = content.encode("utf-8")
     if len(raw_bytes) > MAX_WRITE_BYTES:
@@ -228,29 +476,24 @@ def _write_file_impl(root: pathlib.Path, rel_path: str, content: str, *, enforce
     existed = target.exists() and target.is_file()
     target.write_bytes(raw_bytes)
     rel = str(target.relative_to(pathlib.Path(os.path.realpath(root)))).replace("\\", "/")
-    return {
+    out: dict[str, Any] = {
         "path": rel,
         "bytes": len(raw_bytes),
         "lines": content.count("\n") + (1 if content and not content.endswith("\n") else 0),
         "action": "updated" if existed else "created",
         "status": "ok",
     }
+    if target.suffix.lower() in (".py", ".json", ".yaml", ".yml"):
+        lint = _lint_file(target)
+        if lint is not None and not lint.get("ok"):
+            out["lint"] = lint
+    return out
 
 
 def _apply_patch_impl(
     root: pathlib.Path, rel_path: str, old_str: str, new_str: str, *, enforce_quota: bool = False
 ) -> dict[str, Any]:
-    target = _resolve_confined(root, rel_path)
-    if target.is_symlink():
-        raise ValueError("Refusing to patch symlink")
-    cur = target.read_text(encoding="utf-8")
-    count = cur.count(old_str)
-    if count == 0:
-        raise ValueError(f"Target snippet not found in {rel_path}")
-    if count > 1:
-        raise ValueError(f"Target snippet matched {count} times in {rel_path}; provide more context")
-    updated = cur.replace(old_str, new_str, 1)
-    res = _write_file_impl(root, rel_path, updated, enforce_quota=enforce_quota)
+    res = _edit_file_impl(root, rel_path, old_str, new_str, enforce_quota=enforce_quota)
     res["action"] = "patched"
     return res
 
@@ -277,7 +520,13 @@ def _probe_systemd_memcap() -> bool:
         return False
     try:
         r = subprocess.run(
-            ["systemd-run", "--user", "--scope", "--quiet", "-p", f"MemoryMax={MAX_CMD_PHYS_MEM}", "--", "/bin/true"],
+            [
+                "systemd-run", "--user", "--scope", "--quiet",
+                "-p", f"MemoryHigh={MAX_CMD_PHYS_HIGH}",
+                "-p", f"MemoryMax={MAX_CMD_PHYS_MEM}",
+                "-p", f"MemorySwapMax={MAX_CMD_PHYS_SWAP}",
+                "--", "/bin/true",
+            ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=5,
@@ -671,19 +920,49 @@ class ChatSandbox:
 
     def list_dir(self, rel_path: str = ".") -> dict[str, Any]:
         self.ensure_dirs(); self.touch()
-        return _list_dir_impl(self.workspace_dir, rel_path)
+        root, sub, is_skills = _resolve_read_root(self.workspace_dir, rel_path)
+        res = _list_dir_impl(root, sub)
+        if is_skills:
+            res["path"] = "/opt/skills" if sub == "." else f"/opt/skills/{sub}"
+            for e in res.get("entries", []):
+                e["path"] = f"/opt/skills/{e['path']}"
+        return res
 
     def read_file(self, rel_path: str, max_bytes: int = MAX_READ_BYTES) -> dict[str, Any]:
         self.ensure_dirs(); self.touch()
-        return _read_file_impl(self.workspace_dir, rel_path, max_bytes=max_bytes)
+        root, sub, is_skills = _resolve_read_root(self.workspace_dir, rel_path)
+        res = _read_file_impl(root, sub, max_bytes=max_bytes)
+        if is_skills:
+            res["path"] = f"/opt/skills/{res['path']}"
+        return res
 
     def search_files(self, pattern: str, rel_path: str = ".") -> dict[str, Any]:
+        return self.grep_files(pattern, rel_path)
+
+    def grep_files(
+        self, pattern: str, rel_path: str = ".", *, glob_pat: str = "", context_lines: int = 1, max_matches: int = 50
+    ) -> dict[str, Any]:
         self.ensure_dirs(); self.touch()
-        return _search_files_impl(self.workspace_dir, pattern, rel_path)
+        root, sub, is_skills = _resolve_read_root(self.workspace_dir, rel_path)
+        return _grep_files_impl(
+            root, pattern, sub, glob_pat=glob_pat, context_lines=context_lines,
+            max_matches=max_matches, prefix=("/opt/skills/" if is_skills else ""),
+        )
+
+    def find_files(self, pattern: str = "*", rel_path: str = ".", *, max_results: int = 100) -> dict[str, Any]:
+        self.ensure_dirs(); self.touch()
+        root, sub, is_skills = _resolve_read_root(self.workspace_dir, rel_path)
+        return _find_files_impl(
+            root, pattern, sub, max_results=max_results, prefix=("/opt/skills/" if is_skills else ""),
+        )
 
     def write_file(self, rel_path: str, content: str) -> dict[str, Any]:
         self.ensure_dirs(); self.touch()
         return _write_file_impl(self.workspace_dir, rel_path, content, enforce_quota=True)
+
+    def edit_file(self, rel_path: str, old_text: str, new_text: str) -> dict[str, Any]:
+        self.ensure_dirs(); self.touch()
+        return _edit_file_impl(self.workspace_dir, rel_path, old_text, new_text, enforce_quota=True)
 
     def apply_patch(self, rel_path: str, old_str: str, new_str: str) -> dict[str, Any]:
         self.ensure_dirs(); self.touch()
@@ -724,6 +1003,7 @@ class ChatSandbox:
             "-e", "MPLCONFIGDIR=/tmp/mplconfig",
             "-w", "/workspace",
             "-v", f"{ws_host}:/workspace:rw",
+            "-v", f"{SKILLS_ROOT.resolve()}:/opt/skills:ro",
             DOCKER_SANDBOX_IMAGE,
             "bash", "-lc", f"mkdir -p /tmp/mplconfig && {command}",
         ]
@@ -812,6 +1092,7 @@ class ChatSandbox:
             "--cap-drop", "ALL",
             "--clearenv",
             "--ro-bind", "/usr", "/usr",
+            "--ro-bind", str(SKILLS_ROOT), "/opt/skills",
             "--symlink", "usr/lib", "/lib",
             "--symlink", "usr/lib64", "/lib64",
             "--symlink", "usr/bin", "/bin",
@@ -849,7 +1130,7 @@ class ChatSandbox:
                     "--setenv", "PYTHONPATH", f"/opt/sandbox_venv/{rel_sp}",
                 ]
                 if (py_dir / "bin" / "python3").exists():
-                    path_val = "/opt/python3.12/bin:/usr/local/bin:/usr/bin:/bin"
+                    path_val = "/opt/sandbox_venv/bin:/opt/python3.12/bin:/usr/local/bin:/usr/bin:/bin"
                     py_bin = "/opt/python3.12/bin/python3"
         bwrap_cmd += ["--setenv", "PATH", path_val]
 
@@ -876,8 +1157,9 @@ class ChatSandbox:
         if self.use_systemd_memcap:
             full_cmd = [
                 "systemd-run", "--user", "--scope", "--quiet",
+                "-p", f"MemoryHigh={MAX_CMD_PHYS_HIGH}",
                 "-p", f"MemoryMax={MAX_CMD_PHYS_MEM}",
-                "-p", "MemorySwapMax=0",
+                "-p", f"MemorySwapMax={MAX_CMD_PHYS_SWAP}",
                 "--",
             ] + bwrap_cmd
         else:
@@ -924,7 +1206,7 @@ class ChatSandbox:
             "timed_out": timed_out,
             "network": allow_network,
             "engine": "bubblewrap",
-            "mem_cap": f"systemd {MAX_CMD_PHYS_MEM} + RLIMIT_AS 3G" if self.use_systemd_memcap else "RLIMIT_AS 3G (fallback)",
+            "mem_cap": f"systemd {MAX_CMD_PHYS_HIGH}/{MAX_CMD_PHYS_MEM} + swap {MAX_CMD_PHYS_SWAP} + RLIMIT_AS 3G" if self.use_systemd_memcap else "RLIMIT_AS 3G (fallback)",
             "stdout": _truncate(stdout),
             "stderr": _truncate(stderr + quota_note),
         }
@@ -952,7 +1234,7 @@ class SandboxManager:
                 "engine": "docker",
                 "py_pkgs": [
                     "numpy", "scipy", "h5py", "pandas", "openpyxl", "pypdf",
-                    "pdfplumber", "python-docx", "python-pptx", "matplotlib", "pillow", "pyyaml", "tabulate",
+                    "pdfplumber", "python-docx", "python-pptx", "matplotlib", "pillow", "pyyaml", "tabulate", "ruff", "pytest",
                 ],
                 "missing_pkgs": ["sympy", "reportlab", "weasyprint", "fpdf"],
                 "pdf_tools": ["matplotlib PdfPages", "python-docx (no pdflatex in slim image)"],
@@ -998,7 +1280,7 @@ class SandboxManager:
 
         py_pkgs = [
             "numpy", "scipy", "h5py", "pandas", "openpyxl", "pypdf",
-            "pdfplumber", "python-docx", "python-pptx", "matplotlib", "pillow", "pyyaml", "tabulate",
+            "pdfplumber", "python-docx", "python-pptx", "matplotlib", "pillow", "pyyaml", "tabulate", "ruff", "pytest",
         ]
         missing_pkgs: list[str] = []
         if SANDBOX_VENV_DIR.exists():
@@ -1025,7 +1307,7 @@ class SandboxManager:
     def mem_cap_label(self) -> str:
         if is_windows() or self.engine == "docker":
             return f"docker {MAX_CMD_DOCKER_MEM} (no swap, ro-root)"
-        return f"systemd {MAX_CMD_PHYS_MEM} + RLIMIT_AS 3G" if self.use_systemd_memcap else "RLIMIT_AS 3G (fallback)"
+        return f"systemd {MAX_CMD_PHYS_HIGH}/{MAX_CMD_PHYS_MEM} + swap {MAX_CMD_PHYS_SWAP} + RLIMIT_AS 3G" if self.use_systemd_memcap else "RLIMIT_AS 3G (fallback)"
 
     def get(self, chat_id: str) -> ChatSandbox:
         with self._lock:
@@ -1106,10 +1388,21 @@ class HostWorkspace:
         return _read_file_impl(self.workdir, rel_path, max_bytes=max_bytes)
 
     def search_files(self, pattern: str, rel_path: str = ".") -> dict[str, Any]:
-        return _search_files_impl(self.workdir, pattern, rel_path)
+        return self.grep_files(pattern, rel_path)
+
+    def grep_files(
+        self, pattern: str, rel_path: str = ".", *, glob_pat: str = "", context_lines: int = 1, max_matches: int = 50
+    ) -> dict[str, Any]:
+        return _grep_files_impl(self.workdir, pattern, rel_path, glob_pat=glob_pat, context_lines=context_lines, max_matches=max_matches)
+
+    def find_files(self, pattern: str = "*", rel_path: str = ".", *, max_results: int = 100) -> dict[str, Any]:
+        return _find_files_impl(self.workdir, pattern, rel_path, max_results=max_results)
 
     def write_file(self, rel_path: str, content: str) -> dict[str, Any]:
         return _write_file_impl(self.workdir, rel_path, content, enforce_quota=False)
+
+    def edit_file(self, rel_path: str, old_text: str, new_text: str) -> dict[str, Any]:
+        return _edit_file_impl(self.workdir, rel_path, old_text, new_text, enforce_quota=False)
 
     def apply_patch(self, rel_path: str, old_str: str, new_str: str) -> dict[str, Any]:
         return _apply_patch_impl(self.workdir, rel_path, old_str, new_str, enforce_quota=False)

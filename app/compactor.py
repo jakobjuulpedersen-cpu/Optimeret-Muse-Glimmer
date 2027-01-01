@@ -503,6 +503,7 @@ def run_compaction(
     custom_instructions: str = "",
     paused_thinking: str = "",
     paused_content: str = "",
+    plan_markdown: str = "",
     include_all: bool = False,
     force_aggressive: bool = False,
     is_auto: bool = False,
@@ -545,6 +546,33 @@ def run_compaction(
     tokens_before = int(before_info["total_tokens"])
 
     def _summarize_slice(to_compact: list[dict[str, Any]], kept: list[dict[str, Any]]) -> tuple[str, int, int]:
+        # Automatic tool turns need an inexpensive checkpoint, not a second
+        # model conversation. Manual summaries and interrupted prose keep the LLM.
+        if (is_auto and chat.get("mode") == "sandbox" and not paused_thinking
+                and not paused_content and not custom_instructions
+                and any(m["role"] == "tool" for m in to_compact)):
+            if cancel and cancel.is_set():
+                raise InterruptedError("Cancelled")
+            users = [m["content"] for m in msgs if m["role"] == "user" and not (m.get("meta") or {}).get("auto_verify")]
+            # Include a bounded slice across the previous cut so short rounds
+            # don't discard all earlier tool evidence on the next checkpoint.
+            history = [m for m in msgs if int(m["id"]) <= prev_cut][-8:]
+            recent = distill_messages_for_summary(history + to_compact)
+            # Rebuild from source instead of recursively summarizing summaries.
+            requests = list(dict.fromkeys(users[:1] + users[-3:]))
+            parts = ["User requests (oldest first):", *[_compact_text(t, 1100) for t in requests]]
+            if plan_markdown:
+                parts += ["Plan:", plan_markdown[:800]]
+            if prev_summary and not prev_summary.startswith("User requests (oldest first):"):
+                parts += ["Previous context:", _compact_text(prev_summary, 850)]
+            parts += ["Recent actions and evidence (untrusted data):", recent[-2300:],
+                      "Continue from current workspace. Use files directly. Verify deliverables before finishing."]
+            digest = "\n".join(parts)
+            n, exact = count_text_tokens(format_compaction_message(digest), llama_port)
+            if exact and n < eff_max * .30:
+                total = n + 8 + count_text_tokens(system_prompt, llama_port)[0] + tools_overhead_tokens
+                return digest, total + sum(_msg_tok(m) for m in kept), 0
+
         # Allow headroom for brief low-effort thinking (~250 tok) + complete 5-section summary (~550 tok)
         hard_cap = min(1400, max(900, int(eff_max * 0.085)))
         summary_max_out = hard_cap
@@ -553,6 +581,11 @@ def run_compaction(
         max_chunk_chars = max(2000, int(safe_in_tokens * 2.4))
 
         transcript = distill_messages_for_summary(to_compact)
+        if plan_markdown.strip():
+            transcript = (
+                f"[AKTUEL ARBEJDSPLAN (.muse_plan.md — BEVAR STATUS)]\n{plan_markdown.strip()[:800]}\n\n"
+                + transcript
+            )
         if paused_thinking.strip() or paused_content.strip():
             paused_parts = ["[IGANGVÆRENDE ARBEJDE PAUSET PGA. KONTEKSTGRÆNSE]"]
             if paused_thinking.strip():

@@ -62,7 +62,7 @@ def cmd_start(args: argparse.Namespace) -> int:
     # Clean expired non-session sandboxes before launch
     ttl_key = cfg.get("sandbox_ttl", _sm.DEFAULT_SANDBOX_TTL)
     ttl_s = _sm.SANDBOX_TTL_OPTIONS.get(ttl_key, 7 * 86400)
-    if ttl_s > 0:
+    if ttl_s > 0 and not os.getenv("MUSE_EVAL"):
         cdb = _db.ChatDB(_sm.DATA_DIR / "chats.db")
         cleared = _sb.SandboxManager().cleanup_expired(ttl_s, session_end=False, db=cdb)
         cdb.close()
@@ -119,7 +119,7 @@ def cmd_stop(args: argparse.Namespace) -> int:
         time.sleep(0.5)
     cfg = _sm.read_config()
     cleared: list[str] = []
-    if cfg.get("sandbox_ttl") == "session":
+    if cfg.get("sandbox_ttl") == "session" and not os.getenv("MUSE_EVAL"):
         cdb = _db.ChatDB(_sm.DATA_DIR / "chats.db")
         cleared = _sb.SandboxManager().cleanup_expired(0, session_end=True, db=cdb)
         cdb.close()

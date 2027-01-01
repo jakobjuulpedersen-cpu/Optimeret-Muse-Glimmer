@@ -56,7 +56,7 @@ Muse_Glimmer start
 chmod +x ./install.sh && ./install.sh
 ```
 
-På Linux bruges **`bubblewrap` (`bwrap`)** + isoleret `app/sandbox_venv` + `systemd-run --user` (`MemoryMax=768M`) i stedet for Docker.
+På Linux bruges **`bubblewrap` (`bwrap`)** + isoleret `app/sandbox_venv` + `systemd-run --user` (`MemoryHigh=1024M`, `MemoryMax=1536M`, `MemorySwapMax=256M`) i stedet for Docker.
 
 ---
 
@@ -81,3 +81,11 @@ På Linux bruges **`bubblewrap` (`bwrap`)** + isoleret `app/sandbox_venv` + `sys
   - Upload vilkårlige filer via drag-and-drop eller **Upload**-knappen → `/workspace/uploads/`.
   - Resultater fra `/workspace/outputs/` vises som **Download-kort** + **ZIP alt** i højre sidepanel.
 - **Host PC (opt-in):** Skriveoperationer og shell-kommandoer blokerer altid ved **Godkend / Afvis**-kort med eksakt diff/kommando.
+
+## Skills og hukommelse
+
+- Brug `/skill navn [opgave]` i Sandkasse. De fire medfølgende skills kopieres ved første start og monteres skrivebeskyttet på `/opt/skills` i både Linux og Docker.
+- `/save-skill navn [fokus]` læser `scripts/*.py`, `tests/test_skill.py` og eventuelt `SKILL.md` fra den aktuelle sandkasse. Angiv fokus, hvis der ikke er en SKILL.md. En ren sandkasse kører pytest uden netværk. Gennemgå indhold og godkend eller afvis i Skills. Godkendelse gør indholdet tilgængeligt på tværs af chats.
+- `/remember tekst` gemmer en søgbar lokal note. Administrér noter i Hukommelse. Fastgjorte noter indgår automatisk i alle chats med op til 200 tokens i alt. Sandkassens model kan søge i alle noter med `memory_search`.
+- Smart fortolkning er som udgangspunkt slået fra. Brug `/spec opgave` til én opgave eller `/literal opgave` for at springe fortolkningen over. Auto-verifikation kan bede om højst to rettelser.
+- `delegate_subtask` bruger samme model sekventielt. Delopgaven har højst fire læse- eller søgetrin, ingen rekursion og højst 600 tokens i resuméet.

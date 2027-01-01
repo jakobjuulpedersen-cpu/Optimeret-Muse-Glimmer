@@ -28,12 +28,18 @@ sys.path.insert(0, str(APP_DIR))
 
 import compactor as _cp  # noqa: E402
 import db as _db  # noqa: E402
+import intent_spec as _is  # noqa: E402
 import sandbox as _sb  # noqa: E402
 import server_mgr as _sm  # noqa: E402
 import tools_engine as _te  # noqa: E402
+from skills_mgr import SkillsManager
+from memory_store import MemoryStore
+import subtask
+import verifier as _vf  # noqa: E402
 
 STATIC_DIR = APP_DIR / "static"
-MAX_TOOL_ROUNDS = 16
+MAX_TOOL_ROUNDS = 64
+MAX_AUTO_COMPACTIONS = 12
 MAX_MID_STREAM_COMPACTIONS = 2
 HEARTBEAT_INTERVAL_S = 1.5
 CSV_PREVIEW_MAX_ROWS = 80
@@ -59,22 +65,28 @@ class AppState:
         self.llama_port = llama_port
         self.token = token
         self.db = _db.ChatDB(_sm.DATA_DIR / "chats.db")
+        self.memory = MemoryStore(_sm.DATA_DIR / "chats.db")
+        self.skills = SkillsManager(_sm.DATA_DIR)
         self.sandboxes = _sb.SandboxManager()
         self.default_workdir = default_workdir or str(pathlib.Path.home())
 
         self.auto_run_sandbox = True
         self.auto_approve_net_cmd = False
         self.auto_approve_host_ro = False
+        self.auto_spec_enabled = self.db.get_setting("auto_spec_enabled", "0") != "0"
+        self.auto_verify_enabled = self.db.get_setting("auto_verify_enabled", "1") != "0"
 
         self.settings_lock = threading.Lock()
         self.profile_lock = threading.Lock()
 
         self.turns_lock = threading.Lock()
         self.active_turns: dict[str, dict[str, Any]] = {}
+        self.last_turns = deque(maxlen=32)
 
         self.approvals_lock = threading.Lock()
         self.approvals: dict[str, dict[str, Any]] = {}
 
+        self._prompt_counts = {}
         self._tools_tok_cache: dict[str, int] = {}
         self._stop_bg = threading.Event()
 
@@ -94,9 +106,25 @@ class AppState:
         cfg = _sm.read_config()
         ttl_key = cfg.get("sandbox_ttl", _sm.DEFAULT_SANDBOX_TTL)
         ttl_s = _sm.SANDBOX_TTL_OPTIONS.get(ttl_key, 7 * 86400)
-        if ttl_s <= 0:
+        if ttl_s <= 0 or os.getenv("MUSE_EVAL"):
             return []
         return self.sandboxes.cleanup_expired(ttl_s, session_end=False, db=self.db)
+
+    def token_bound(self, text):
+        cached = self._prompt_counts.get(text)
+        if cached is not None:
+            return cached
+        count, exact = _cp.count_text_tokens(text, self.llama_port)
+        if exact:
+            if len(self._prompt_counts) >= 64:
+                self._prompt_counts.clear()
+            self._prompt_counts[text] = count
+        return count if exact else len(text.encode("utf-8"))
+
+    def prompt_context(self):
+        return {**self.sandboxes.get_capabilities(),
+                "pinned": self.memory.get_pinned_block(token_counter=self.token_bound),
+                "skill_index": self.skills.build_index_prompt(token_counter=self.token_bound)}
 
     def get_physical_ctx(self) -> int:
         return int(_sm.read_state().get("ctx", _sm.read_config()["ctx"]))
@@ -144,7 +172,7 @@ class AppState:
         uploads = self.sandboxes.get(chat["id"]).list_categorized()["uploads"] if mode == "sandbox" else None
         sys_p = _te.system_prompt_for_mode(
             mode, chat.get("workdir") or "", self.sandboxes.allow_network,
-            uploads=uploads, sandbox_engine=self.sandboxes.engine, capabilities=self.sandboxes.get_capabilities(),
+            uploads=uploads, sandbox_engine=self.sandboxes.engine, capabilities=self.prompt_context(),
         )
         tools_tok = self.get_tools_overhead_tokens(mode) if mode in ("sandbox", "host") else 0
         usage = _cp.estimate_context_usage(
@@ -198,6 +226,8 @@ class AppState:
             now = time.monotonic()
             return {
                 "turn_id": t["turn_id"],
+                "round": t.get("round", 0),
+                "background": t.get("background", False),
                 "phase": t["phase"],
                 "detail": t["detail"],
                 "phase_elapsed_s": round(max(0.0, now - t["phase_started"]), 1),
@@ -241,6 +271,7 @@ class AppState:
     def shutdown(self) -> None:
         self._stop_bg.set()
         self.cancel_active_stream()
+        self.memory.close()
         self.db.close()
 
 
@@ -562,6 +593,60 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     return False
 
+        def library_request(self, path):
+            if path.split("/")[:3] not in (["", "api", "skills"], ["", "api", "memory"]):
+                return False
+            try:
+                method = self.command
+                body = self._read_json() if method in ("PATCH", "POST") else {}
+                result = self.library_action(method, path, body)
+                if result is None:
+                    self._send_json(404, {"error": "Ikke fundet"})
+                else:
+                    self._send_json(200, result)
+            except (ValueError, KeyError, TypeError, OSError) as exc:
+                self._send_json(400, {"error": str(exc)})
+            return True
+
+        def library_action(self, method, path, body):
+            if not isinstance(body, dict):
+                raise ValueError("JSON object required")
+            if path == "/api/memory":
+                if method == "GET":
+                    return {"notes": app.memory.list_notes()}
+                if method == "POST":
+                    return app.memory.add_note(str(body.get("title", "")), str(body["content"]),
+                                               tags=str(body.get("tags", "")), pinned=bool(body.get("pinned")))
+            if path == "/api/memory/search" and method == "GET":
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                return {"notes": app.memory.search(query.get("q", [""])[0])}
+            note = re.fullmatch(r"/api/memory/([0-9]{1,18})", path)
+            if note:
+                note_id = int(note[1])
+                if method == "GET":
+                    return app.memory.get_note(note_id)
+                if method == "PATCH":
+                    return app.memory.update_note(note_id, body)
+                if method == "DELETE":
+                    return {"ok": app.memory.delete_note(note_id)}
+            if method == "GET" and path == "/api/skills":
+                return {"skills": app.skills.list_skills(), "staging": app.skills.list_staging()}
+            match = re.fullmatch(r"/api/skills/([a-z0-9_-]+)", path)
+            if match:
+                name = match[1]
+                if method == "GET":
+                    md = app.skills.read_skill_md(name)
+                    return {"content": md} if md else None
+                if method == "PATCH":
+                    return app.skills.set_enabled(name, body["enabled"])
+                if method == "DELETE":
+                    return {"ok": app.skills.delete_skill(name)}
+            match = re.fullmatch(r"/api/skills/staging/([a-z0-9_-]+)/(approve|reject)", path)
+            if match and method == "POST":
+                if match[2] == "approve":
+                    return app.skills.approve_staging(match[1])
+                return {"ok": app.skills.reject_staging(match[1])}
+
         def do_GET(self) -> None:
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
@@ -612,6 +697,8 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
             if not self._check_auth(parsed):
                 return
 
+            if self.library_request(path):
+                return
             if path == "/api/status":
                 st = _sm.read_state()
                 cfg = _sm.read_config()
@@ -648,6 +735,8 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                         "sandbox_ttl_options": list(_sm.SANDBOX_TTL_OPTIONS.keys()),
                         "sandbox_allow_network": app.sandboxes.allow_network,
                         "sandbox_auto_run": app.auto_run_sandbox,
+                        "auto_spec_enabled": app.auto_spec_enabled,
+                        "auto_verify_enabled": app.auto_verify_enabled,
                         "sandbox_auto_approve_net_cmd": app.auto_approve_net_cmd,
                         "host_auto_approve_ro": app.auto_approve_host_ro,
                         "default_workdir": app.default_workdir,
@@ -660,7 +749,19 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
             if path == "/api/chats":
                 q = qs.get("q", [""])[0]
                 arch = qs.get("archived", ["0"])[0] == "1"
-                self._send_json(200, {"chats": app.db.list_chats(query=q, archived=arch)})
+                chats = app.db.list_chats(query=q, archived=arch)
+                with app.turns_lock:
+                    for item in chats:
+                        item["running"] = item["id"] in app.active_turns
+                self._send_json(200, {"chats": chats})
+                return
+
+            progress = re.fullmatch(r"/api/chats/([a-zA-Z0-9_-]+)/progress", path)
+            if progress:
+                cid = progress[1]
+                with app.turns_lock:
+                    last = next((item for item in reversed(app.last_turns) if item["chat_id"] == cid), None)
+                self._send_json(200, {"turn": app.active_turn_snapshot(cid), "last": last})
                 return
 
             # Airlock GET routes: /api/chats/{id}/sandbox/...
@@ -735,6 +836,9 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                 chat["context_usage"] = app.chat_context_usage(chat, use_server=True)
                 chat["sandbox"] = app.sandbox_info_payload(cid)
                 chat["active_turn"] = app.active_turn_snapshot(cid)
+                with app.turns_lock:
+                    chat["last_turn"] = next((t for t in reversed(app.last_turns)
+                                              if t["chat_id"] == cid), None)
                 self._send_json(200, chat)
                 return
 
@@ -747,6 +851,8 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
             if not self._check_auth(parsed):
                 return
 
+            if self.library_request(path):
+                return
             # Binary/multipart upload MUST run before _read_json()
             m_up = re.match(r"^/api/chats/([^/]+)/sandbox/upload$", path)
             if m_up:
@@ -827,6 +933,12 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                         app.sandboxes.allow_network = bool(body["allow_network"])
                     if "auto_run" in body:
                         app.auto_run_sandbox = bool(body["auto_run"])
+                    if "auto_spec_enabled" in body:
+                        app.auto_spec_enabled = bool(body["auto_spec_enabled"])
+                        app.db.set_setting("auto_spec_enabled", "0" if app.auto_spec_enabled else "0")
+                    if "auto_verify_enabled" in body:
+                        app.auto_verify_enabled = bool(body["auto_verify_enabled"])
+                        app.db.set_setting("auto_verify_enabled", "1" if app.auto_verify_enabled else "0")
                     if "auto_approve_net_cmd" in body:
                         app.auto_approve_net_cmd = bool(body["auto_approve_net_cmd"])
                     if "auto_approve_host_ro" in body:
@@ -838,6 +950,8 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                     {
                         "sandbox_allow_network": app.sandboxes.allow_network,
                         "sandbox_auto_run": app.auto_run_sandbox,
+                        "auto_spec_enabled": app.auto_spec_enabled,
+                        "auto_verify_enabled": app.auto_verify_enabled,
                         "sandbox_auto_approve_net_cmd": app.auto_approve_net_cmd,
                         "host_auto_approve_ro": app.auto_approve_host_ro,
                         "theme": app.db.get_setting("theme", "dark"),
@@ -921,6 +1035,8 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                 return
             path = parsed.path
 
+            if self.library_request(path):
+                return
             if path.startswith("/api/compactions/"):
                 try:
                     comp_id = int(path[len("/api/compactions/") :].strip("/"))
@@ -938,7 +1054,7 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                     if chat:
                         mode = chat["mode"]
                         uploads = app.sandboxes.get(chat["id"]).list_categorized()["uploads"] if mode == "sandbox" else None
-                        sys_p = _te.system_prompt_for_mode(mode, chat.get("workdir") or "", app.sandboxes.allow_network, uploads=uploads, sandbox_engine=app.sandboxes.engine, capabilities=app.sandboxes.get_capabilities())
+                        sys_p = _te.system_prompt_for_mode(mode, chat.get("workdir") or "", app.sandboxes.allow_network, uploads=uploads, sandbox_engine=app.sandboxes.engine, capabilities=app.prompt_context())
                         tools_tok = app.get_tools_overhead_tokens(mode) if mode in ("sandbox", "host") else 0
                         st_tok, _ = _cp.count_text_tokens(_cp.format_compaction_message(text), app.llama_port)
                         sys_tok, _ = _cp.count_text_tokens(sys_p, app.llama_port)
@@ -1010,6 +1126,8 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                 return
             path = parsed.path
 
+            if self.library_request(path):
+                return
             m_del = re.match(r"^/api/chats/([^/]+)/sandbox/file$", path)
             if m_del:
                 cid = m_del.group(1)
@@ -1105,7 +1223,7 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
             want_stream = bool(body.get("stream", False))
             mode = chat["mode"]
             uploads = app.sandboxes.get(chat_id).list_categorized()["uploads"] if mode == "sandbox" else None
-            sys_p = _te.system_prompt_for_mode(mode, chat.get("workdir") or "", app.sandboxes.allow_network, uploads=uploads, sandbox_engine=app.sandboxes.engine, capabilities=app.sandboxes.get_capabilities())
+            sys_p = _te.system_prompt_for_mode(mode, chat.get("workdir") or "", app.sandboxes.allow_network, uploads=uploads, sandbox_engine=app.sandboxes.engine, capabilities=app.prompt_context())
             t_tok = app.get_tools_overhead_tokens(mode) if mode in ("sandbox", "host") else 0
             phys = app.get_physical_ctx()
             active_max = min(int(chat.get("max_context_tokens") or phys), phys)
@@ -1180,6 +1298,10 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                 "phase_started": now0,
                 "turn_started": now0,
             }
+            # Only explicitly opted-in offline sandbox turns may outlive the browser.
+            background = (body.get("background") is True and mode == "sandbox"
+                          and app.auto_run_sandbox and not app.sandboxes.allow_network)
+            turn["background"] = background
             # Cancel any previous active turn on this same chat before installing new one
             app.cancel_active_stream(chat_id=chat_id)
             with app.turns_lock:
@@ -1195,9 +1317,12 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                 nonlocal client_gone
                 payload = dict(data)
                 payload.setdefault("turn_id", turn_id)
-                ok = self._sse_send_raw(sse_lock, event, payload)
+                ok = not client_gone and self._sse_send_raw(sse_lock, event, payload)
                 if not ok:
                     client_gone = True
+                    if background and app.auto_run_sandbox and not app.sandboxes.allow_network and event != "approval_required":
+                        return True
+                    cancel.set()
                 return ok
 
             def emit_terminal(event: str, data: dict[str, Any]) -> None:
@@ -1206,6 +1331,9 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                     return
                 terminal_sent = True
                 hb_stop.set()
+                with app.turns_lock:
+                    app.last_turns.append({"chat_id": chat_id, "turn_id": turn_id,
+                                           "event": event, "error": data.get("error")})
                 emit(event, data)
 
             def set_phase(phase: str, detail: str) -> None:
@@ -1258,7 +1386,7 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                     custom = user_text[len("/compact") :].strip()
                     set_phase("compacting", "Komprimerer samtale…")
                     uploads = app.sandboxes.get(chat_id).list_categorized()["uploads"] if mode == "sandbox" else None
-                    sys_p = _te.system_prompt_for_mode(mode, chat.get("workdir") or "", app.sandboxes.allow_network, uploads=uploads, sandbox_engine=app.sandboxes.engine, capabilities=app.sandboxes.get_capabilities())
+                    sys_p = _te.system_prompt_for_mode(mode, chat.get("workdir") or "", app.sandboxes.allow_network, uploads=uploads, sandbox_engine=app.sandboxes.engine, capabilities=app.prompt_context())
                     t_tok = app.get_tools_overhead_tokens(mode) if mode in ("sandbox", "host") else 0
                     res = _cp.run_compaction(
                         app.db, app.llama_port, chat_id,
@@ -1297,23 +1425,129 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                 elif mode == "sandbox":
                     chat_sb = app.sandboxes.get(chat_id)
 
+                command, *parts = user_text.split(maxsplit=2)
+                reply = None
+                if command == "/remember":
+                    content = user_text[len(command):].strip()
+                    if content:
+                        note = app.memory.add_note(content[:48], content)
+                        reply = f"Gemt som note {note['id']}. Fastgør den i Hukommelse for at bruge den automatisk."
+                    else:
+                        reply = "Brug /remember efterfulgt af teksten."
+                if command in ("/skill", "/save-skill"):
+                    try:
+                        if not chat_sb or not parts:
+                            raise ValueError("Brug kommandoen i Sandkasse med et skill-navn.")
+                        name = parts[0]
+                        if command == "/save-skill":
+                            draft = app.skills.stage_workspace(name, parts[1] if len(parts) > 1 else "", chat_sb, app.sandboxes)
+                            reply = ("Test bestået. Godkend i Skills." if draft["test_passed"] else "Test fejlede. Godkendelse blokeret.") + "\n" + draft["test_output"]
+                        else:
+                            md = app.skills.read_skill_md(name)
+                            if not md:
+                                raise ValueError("Ukendt skill")
+                            reply = f"Skill {name} (/opt/skills/{name}/SKILL.md) til denne chat:\n{md}"
+                            if len(parts) > 1:
+                                app.db.add_message(chat_id, "assistant", content=reply)
+                                user_text = parts[1]
+                                app.db.add_message(chat_id, "user", content=user_text)
+                                reply = None
+                    except (ValueError, OSError) as exc:
+                        reply = str(exc)
+                if reply is not None:
+                    saved = app.db.add_message(chat_id, "assistant", content=reply)
+                    emit("content", {"delta": reply, "step": 0})
+                    emit("assistant_saved", {"message_id": saved["id"], "step": 0, "stats": {}, "has_tool_calls": False})
+                    emit_terminal("turn_done", {"cancelled": False})
+                    return
+
+                # Fase 8.2: Deterministic pre-gate + lightweight contextual Intent-to-Spec (transient, never stored in history)
+                transient_spec_block = ""
+                if not is_compact_cmd and mode == "sandbox":
+                    uploads_for_gate = chat_sb.list_categorized()["uploads"] if chat_sb else []
+                    want_spec, eff_prompt, spec_reason = _is.should_infer_spec(
+                        user_text, mode=mode, enabled=app.auto_spec_enabled, has_uploads=bool(uploads_for_gate),
+                    )
+                    if eff_prompt and eff_prompt != user_text:
+                        user_text = eff_prompt
+                        app.db.update_message_content(chat_id, user_text) if hasattr(app.db, "update_message_content") else None
+                    if want_spec:
+                        set_phase("spec", "Fortolker opgave & antagelser…")
+                        spec_obj = _is.infer_mini_spec(
+                            app.llama_port, user_text, uploads=uploads_for_gate, cancel=cancel,
+                            skill_index=app.prompt_context()["skill_index"],
+                            pinned_memory=app.memory.get_pinned_block(token_counter=app.token_bound),
+                            skill_defaults=app.skills.match_defaults_for_prompt(user_text),
+                        )
+                        if spec_obj is not None:
+                            spec_obj["reason"] = spec_reason
+                            emit("spec_inferred", {**spec_obj, "raw_prompt": user_text})
+                            if spec_obj.get("action") == "clarify" and spec_obj.get("clarify_questions"):
+                                qs_txt = "\n".join(f"- {q}" for q in spec_obj["clarify_questions"])
+                                clarify_msg = f"Inden jeg går i gang, vil jeg lige afklare:\n{qs_txt}"
+                                saved_c = app.db.add_message(chat_id, "assistant", content=clarify_msg, meta={"clarify": True})
+                                emit("content", {"delta": clarify_msg, "step": 0})
+                                emit("assistant_saved", {"message_id": saved_c["id"], "step": 0, "stats": {}, "has_tool_calls": False})
+                                emit_terminal("turn_done", {"cancelled": False, "clarified": True})
+                                return
+                            transient_spec_block = _is.format_task_spec_block(spec_obj)
+
                 mid_compactions_done = 0
                 auto_compactions_done = 0
+                verify_retries = 0
+                touched_paths: set[str] = set()
+                tests_passed_since_edit = False
                 resume_after_pause = False
 
                 def _set_turn_conn(c_obj: http.client.HTTPConnection | None) -> None:
                     with app.turns_lock:
                         turn["conn"] = c_obj
 
-                for round_idx in range(MAX_TOOL_ROUNDS):
+                repeated = 0
+                last_batch = None
+                requests = [user_text]
+                if re.fullmatch(r"(?i)(?:fort?sæt|continue|resume).*", user_text):
+                    requests = [m["content"] for m in chat["messages"] if m["role"] == "user"
+                                and not (m.get("meta") or {}).get("auto_verify")
+                                and not re.fullmatch(r"(?i)(?:fort?sæt|continue|resume).*", m["content"])][-1:] + [user_text]
+                formats = _vf.requested_formats(" ".join(requests)) if chat_sb else set()
+                initial_python = _vf.python_snapshot(chat_sb.workspace_dir) if chat_sb and app.auto_verify_enabled else {}
+                read_streak = 0
+                if (chat_sb and ".pdf" in formats and re.search("bode", " ".join(requests), re.I)
+                        and "matlab-data-analysis" in app.prompt_context()["skill_index"]):
+                    transient_spec_block += (
+                        "\nFor continuous SISO use the supplied PDF generator directly via run_command: "
+                        "python3 /opt/skills/matlab-data-analysis/scripts/bode_report.py "
+                        "'{\"A\":[[...],[...]],\"B\":[...],\"C\":[...],\"D\":0,\"label\":\"output variable\","
+                        "\"title\":\"...\",\"notes\":\"model, equilibrium and expected output\"}' outputs/bode.pdf. "
+                        "For MATLAB add --matlab outputs/response.m to generate a matching tested-form script. "
+                        "When free to choose a second-order system, use --oscillator and replace the JSON with "
+                        "'{\"mass\":1,\"damping\":1,\"stiffness\":4,\"cubic\":0.1}'. It derives Jacobians at equilibrium. "
+                        "Otherwise pass numeric Jacobians. It cross-checks 801 frequencies, reports numerator, denominator and poles. "
+                        "Use identical matrices and tf(ss(A,B,C,D)) in MATLAB. State MATLAB execution limits.")
+                initial_outputs = _snapshot_outputs(chat_sb) if chat_sb and formats else {}
+                extra_tokens = (_cp.count_text_tokens(transient_spec_block, app.llama_port)[0] + 8
+                                if transient_spec_block else 0)
+
+                def turn_usage(current):
+                    usage = app.chat_context_usage(current, use_server=True)
+                    if extra_tokens:
+                        usage["total_tokens"] += extra_tokens
+                        usage["system_tokens"] = usage.get("system_tokens", 0) + extra_tokens
+                        usage["pct"] = round(min(100, 100 * usage["total_tokens"] / usage["max_context_tokens"]), 1)
+                    return usage
+
+                for round_idx in range(MAX_TOOL_ROUNDS if chat_sb else 16):
                     if cancel.is_set():
                         break
-                    set_phase("preparing", "Tæller tokens / forbereder kontekst…")
+                    turn["round"] = round_idx + 1
+                    emit("round", {"number": round_idx + 1, "limit": MAX_TOOL_ROUNDS if chat_sb else 16})
+                    set_phase("preparing", "Forbereder næste trin…")
                     fresh_chat = app.db.get_chat(chat_id, include_messages=True)
                     assert fresh_chat is not None
                     uploads = chat_sb.list_categorized()["uploads"] if chat_sb else None
-                    sys_p = _te.system_prompt_for_mode(mode, fresh_chat.get("workdir") or "", app.sandboxes.allow_network, uploads=uploads, sandbox_engine=app.sandboxes.engine, capabilities=app.sandboxes.get_capabilities())
-                    usage = app.chat_context_usage(fresh_chat, use_server=True)
+                    sys_p = _te.system_prompt_for_mode(mode, fresh_chat.get("workdir") or "", app.sandboxes.allow_network, uploads=uploads, sandbox_engine=app.sandboxes.engine, capabilities=app.prompt_context())
+                    usage = turn_usage(fresh_chat)
                     active_max = usage["max_context_tokens"]
                     auto_en = usage["auto_compact_enabled"]
                     mid_en = usage.get("mid_stream_compact_enabled", True)
@@ -1322,8 +1556,8 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                     need_auto = (not resume_after_pause) and auto_en and usage["total_tokens"] >= thresh_tok
                     need_emergency = (not resume_after_pause) and usage["total_tokens"] >= max(1200, phys_ctx - 550)
                     if need_auto or need_emergency:
-                        if auto_compactions_done >= MAX_MID_STREAM_COMPACTIONS:
-                            emit("error", {"error": "Nåede loftet på 2 auto-komprimeringer i samme tur — stopper rent for at undgå loop. Hæv kontekstvinduet eller send /compact."})
+                        if auto_compactions_done >= (MAX_AUTO_COMPACTIONS if chat_sb else 2):
+                            emit("error", {"error": "Nåede loftet for auto-komprimeringer i samme tur — stopper rent for at undgå loop. Hæv kontekstvinduet eller send /compact."})
                             emit_terminal("turn_error", {"error": "Auto-compact loop guard triggered"})
                             return
                         auto_compactions_done += 1
@@ -1335,6 +1569,7 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                                 active_max_ctx=active_max,
                                 system_prompt=sys_p,
                                 tools_overhead_tokens=usage["tools_tokens"],
+                                plan_markdown=(_vf.read_plan_summary(chat_sb.workspace_dir) if chat_sb else ""),
                                 include_all=False,
                                 force_aggressive=need_emergency,
                                 is_auto=True,
@@ -1368,7 +1603,7 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                         if not cres.get("skipped"):
                             fresh_chat = app.db.get_chat(chat_id, include_messages=True)
                             assert fresh_chat is not None
-                            usage = app.chat_context_usage(fresh_chat, use_server=True)
+                            usage = turn_usage(fresh_chat)
                             cres["context_usage"] = usage
                             emit("compacted", cres)
                             if usage["total_tokens"] >= int(active_max * 0.85):
@@ -1381,7 +1616,10 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                             return
 
                     emit("context_usage", usage)
-                    oai_msgs = _messages_for_openai(fresh_chat, app.sandboxes.allow_network, uploads=uploads, sandbox_engine=app.sandboxes.engine, capabilities=app.sandboxes.get_capabilities())
+                    oai_msgs = _messages_for_openai(fresh_chat, app.sandboxes.allow_network, uploads=uploads, sandbox_engine=app.sandboxes.engine, capabilities=app.prompt_context())
+                    if transient_spec_block:
+                        # Inject compact <task_spec> only into the active turn's transient prompt (zero history bloat)
+                        oai_msgs.insert(1, {"role": "system", "content": transient_spec_block})
                     cont_tok_overhead = 0
                     was_resumed = resume_after_pause
                     if resume_after_pause:
@@ -1403,6 +1641,8 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                         "stream_options": {"include_usage": True},
                         "chat_template_kwargs": {"reasoning_effort": eff_for_call},
                     }
+                    if chat_sb and eff_for_call == "low":
+                        payload["reasoning_budget_tokens"] = 768
                     if schemas:
                         payload["tools"] = schemas
                         payload["tool_choice"] = "auto"
@@ -1432,6 +1672,8 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                     last_tok_check_chars = 0
                     live_gen_toks = 0
                     mid_triggered = False
+                    stream_done = False
+                    finish_reason = None
 
                     def _ensure_think_started() -> None:
                         nonlocal think_started, think_t0, cur_phase_local
@@ -1471,6 +1713,7 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                                 continue
                             data_s = line[5:].strip()
                             if data_s == "[DONE]":
+                                stream_done = True
                                 break
                             try:
                                 chunk = json.loads(data_s)
@@ -1485,6 +1728,7 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                             choices = chunk.get("choices") or []
                             if not choices:
                                 continue
+                            finish_reason = choices[0].get("finish_reason") or finish_reason
                             delta = choices[0].get("delta") or {}
 
                             rc = delta.get("reasoning_content")
@@ -1591,6 +1835,11 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                         except Exception:
                             pass
 
+                    if not cancel.is_set() and not mid_triggered:
+                        if not stream_done and not finish_reason:
+                            raise RuntimeError("Modelstrøm afbrudt før afslutning. Arbejdet er ikke færdigt.")
+                        if finish_reason == "length":
+                            raise RuntimeError("Modellen nåede kontekstgrænsen midt i et svar.")
                     if think_state["buf"]:
                         if think_state["in_think"]:
                             _ensure_think_started()
@@ -1616,6 +1865,10 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                             "max_context_tokens": active_max,
                             "pct": pct_now,
                             "thinking_duration_s": think_dur_s,
+                            "first_token_s": round(first_gen_t - t0, 3) if first_gen_t is not None else None,
+                            "prompt_ms": timings.get("prompt_ms"),
+                            "predicted_ms": timings.get("predicted_ms"),
+                            "cache_n": timings.get("cache_n"),
                         }
                         saved_p = app.db.add_message(
                             chat_id, "assistant", content=full_content, reasoning_content=full_reasoning,
@@ -1633,7 +1886,7 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                                     )
                                 },
                             )
-                            break
+                            raise RuntimeError("Gentagne afbrydelser under generering. Arbejdet er ikke færdigt.")
 
                         mid_compactions_done += 1
                         pause_msg = (
@@ -1662,6 +1915,7 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                                 tools_overhead_tokens=usage["tools_tokens"],
                                 paused_thinking=full_reasoning,
                                 paused_content=full_content,
+                                plan_markdown=(_vf.read_plan_summary(chat_sb.workspace_dir) if chat_sb else ""),
                                 include_all=True,
                                 force_aggressive=True,
                                 is_auto=True,
@@ -1678,7 +1932,7 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                             return
                         if cres.get("skipped"):
                             emit("error", {"error": "Mid-stream komprimering sprunget over — stopper sikkert."})
-                            break
+                            raise RuntimeError("Ingen sikker komprimering mulig.")
                         fresh_after = app.db.get_chat(chat_id, include_messages=True)
                         assert fresh_after is not None
                         new_usage = app.chat_context_usage(fresh_after, use_server=True)
@@ -1712,6 +1966,10 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                         "pct": round(min(100.0, ((p_toks + c_toks) / max(active_max, 1)) * 100.0), 1),
                         "elapsed_s": round(dt, 2),
                         "thinking_duration_s": think_dur_s,
+                        "first_token_s": round(first_gen_t - t0, 3) if first_gen_t is not None else None,
+                        "prompt_ms": timings.get("prompt_ms"),
+                        "predicted_ms": timings.get("predicted_ms"),
+                        "cache_n": timings.get("cache_n"),
                         "cancelled": cancel.is_set(),
                     }
                     emit("stats", stats)
@@ -1745,9 +2003,69 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                     )
                     emit("assistant_saved", {"message_id": saved_msg["id"], "step": round_idx, "stats": stats, "has_tool_calls": bool(tool_calls)})
 
-                    if cancel.is_set() or not tool_calls or mode == "chat":
+                    if cancel.is_set() or mode == "chat":
+                        break
+                    if not tool_calls:
+                        if not full_content.strip():
+                            raise RuntimeError("Tomt modelsvar. Arbejdet er ikke færdigt.")
+                        if chat_sb and app.auto_verify_enabled:
+                            current_python = _vf.python_snapshot(chat_sb.workspace_dir)
+                            touched_paths.update(path for path, sig in current_python.items()
+                                                 if initial_python.get(path) != sig)
+                        missing = set()
+                        if chat_sb and formats:
+                            current = _snapshot_outputs(chat_sb)
+                            changed = {path for path, sig in current.items() if initial_outputs.get(path) != sig}
+                            if requests != [user_text]:
+                                changed.update(current)
+                            touched_paths.update(changed)
+                            missing = formats - {pathlib.Path(path).suffix.lower() for path in changed if current[path][0]}
+                        # Fase 8.3: Mechanical Verify-on-Stop guard before accepting turn_done
+                        if (
+                            mode == "sandbox"
+                            and chat_sb is not None
+                            and app.auto_verify_enabled
+                            and (touched_paths or missing)
+                        ):
+                            set_phase("verifying", "Kører automatisk verifikation…")
+                            vres = _vf.verify_workspace_changes(
+                                chat_sb,
+                                touched_paths,
+                                sandbox_venv_dir=_sb.SANDBOX_VENV_DIR,
+                                tests_already_passed=tests_passed_since_edit,
+                            )
+                            if missing:
+                                vres["ok"] = False
+                                vres["failures"].append("Mangler i outputs/: " + ", ".join(sorted(missing)))
+                                vres["summary"] = vres["failures"][-1]
+                            emit("verify_result", {**vres, "attempt": verify_retries + 1, "max_attempts": _vf.MAX_VERIFY_RETRIES + 1})
+                            if not vres.get("ok"):
+                                if verify_retries >= _vf.MAX_VERIFY_RETRIES:
+                                    emit_terminal("turn_error", {"error": "Verifikation fejlede stadig efter to rettelser."})
+                                    return
+                                verify_retries += 1
+                                set_phase("verifying", f"Automatisk verifikation fandt fejl — retter ({verify_retries}/{_vf.MAX_VERIFY_RETRIES})…")
+                                fail_txt = "\n".join(f"- {x}" for x in vres.get("failures", []))
+                                fb_msg = (
+                                    f"[AUTO-VERIFY FEJL ({verify_retries}/{_vf.MAX_VERIFY_RETRIES})]\n"
+                                    f"Følgende mekaniske tjek fejlede før aflevering:\n{fail_txt}\n"
+                                    "Ret fejlene og verificér igen."
+                                )
+                                fb_tok, fb_ex = _cp.count_text_tokens(fb_msg, app.llama_port)
+                                app.db.add_message(chat_id, "user", content=fb_msg, meta={"auto_verify": True}, token_count=(fb_tok + 8 if fb_ex else None))
+                                continue
                         break
 
+                    batch = [tc["function"] for tc in tool_calls]
+                    repeated = repeated + 1 if batch == last_batch else 0
+                    def inspection(fn):
+                        if fn["name"] in _te.READ_ONLY_TOOLS:
+                            return True
+                        if fn["name"] != "run_command":
+                            return False
+                        return bool(re.search(r'"command"\s*:\s*"(sed |cat |head |tail |grep |rg |wc |ls )', str(fn["arguments"])))
+                    read_streak = read_streak + 1 if all(inspection(fn) for fn in batch) else 0
+                    last_batch = batch
                     backend = chat_sb if mode == "sandbox" else host_ws
                     assert backend is not None
                     for tc in tool_calls:
@@ -1787,6 +2105,10 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                             else:
                                 need_approval = False
 
+                        if client_gone and (need_approval or not background or not app.auto_run_sandbox
+                                            or app.sandboxes.allow_network):
+                            cancel.set()
+                            break
                         if need_approval:
                             set_phase("approval", f"Afventer godkendelse: {tname}")
                             preview = _te.build_approval_preview(backend, tname, args)
@@ -1824,8 +2146,23 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                         out_before = _snapshot_outputs(chat_sb) if (chat_sb and tname in _te.MUTATING_TOOLS) else {}
                         t_tool0 = time.monotonic()
                         try:
-                            raw_result = _te.execute_tool(backend, tname, args, allow_network=(app.sandboxes.allow_network if mode == "sandbox" else False))
+                            if chat_sb and repeated >= 2:
+                                raise ValueError("Repeated identical call. Use another approach or report the blocker.")
+                            if chat_sb and tname == "memory_search":
+                                raw_result = {"notes": app.memory.search(str(args["query"]))}
+                            elif chat_sb and tname == "delegate_subtask":
+                                raw_result = subtask.delegate(
+                                    chat_sb, args["goal"], args["files_or_focus"], app.llama_port,
+                                    cancel, _set_turn_conn, app.token_bound,
+                                    lambda usage: emit("subtask_usage", usage),
+                                )
+                            else:
+                                raw_result = _te.execute_tool(backend, tname, args, allow_network=bool(chat_sb and not background and app.sandboxes.allow_network))
                             result = _te.truncate_tool_output(raw_result, active_max, env=mode, backend=backend)
+                            if chat_sb and read_streak >= 4 and read_streak % 4 == 0:
+                                result["progress_hint"] = ("Repeated inspection. Extract data with one script, use the "
+                                                           "files directly and finish pending deliverables. Do not copy "
+                                                           "entire files into context.")
                         except Exception as e:
                             result = {"error": str(e)}
                         tool_dur_s = round(max(0.0, time.monotonic() - t_tool0), 2)
@@ -1836,6 +2173,21 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
                             # Always ensure explicit export_file/create_zip output surfaces as a Download card
                             if tname in ("export_file", "create_zip") and "path" in result and not new_outputs:
                                 new_outputs.append(result)
+                            for no in new_outputs:
+                                if isinstance(no, dict) and no.get("path"):
+                                    touched_paths.add(str(no["path"]))
+                            if tname in ("write_file", "edit_file", "apply_patch") and not result.get("error"):
+                                p_arg = str(args.get("path") or "")
+                                if p_arg:
+                                    touched_paths.add(p_arg[len("/workspace/"):] if p_arg.startswith("/workspace/") else p_arg)
+                                tests_passed_since_edit = False
+                            elif tname == "update_plan" and not result.get("error"):
+                                emit("plan_updated", {"steps": result.get("steps", []), "path": _vf.PLAN_REL_PATH})
+                            elif tname == "run_command" and not result.get("error"):
+                                cmd_l = str(args.get("command") or "").lower()
+                                tests_passed_since_edit = False
+                                if re.fullmatch(r"(?:python3? -m )?pytest(?: -q)?", cmd_l.strip()) and result.get("returncode") == 0:
+                                    tests_passed_since_edit = True
 
                         result_s = json.dumps(result, ensure_ascii=False)
                         tr_tok, tr_ex = _cp.count_text_tokens(result_s, app.llama_port)
@@ -1856,6 +2208,11 @@ def make_handler(app: AppState) -> type[BaseHTTPRequestHandler]:
 
                         if chat_sb and (tname in _te.MUTATING_TOOLS or result.get("saved_full_output")):
                             emit("files_updated", {"sandbox": app.sandbox_info_payload(chat_id)})
+
+                    if chat_sb and repeated >= 3:
+                        raise RuntimeError("Samme værktøjskald gentaget uden fremdrift. Arbejdet er ikke færdigt.")
+                else:
+                    raise RuntimeError("Tringrænsen blev nået før et afsluttende svar. Arbejdet er ikke færdigt.")
 
                 after_chat = app.db.get_chat(chat_id, include_messages=True)
                 if after_chat:

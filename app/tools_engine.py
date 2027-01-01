@@ -11,8 +11,8 @@ from typing import Any
 # full output is preserved in /workspace/.muse_tmp/ in Sandbox mode.
 MAX_TOOL_OUTPUT_FRAC = 0.10
 
-READ_ONLY_TOOLS = {"list_dir", "read_file", "search_files"}
-MUTATING_TOOLS = {"write_file", "apply_patch", "run_command", "export_file", "create_zip"}
+READ_ONLY_TOOLS = {"list_dir", "read_file", "search_files", "grep_files", "find_files"}
+MUTATING_TOOLS = {"write_file", "edit_file", "apply_patch", "run_command", "export_file", "create_zip", "update_plan"}
 
 
 def _head_tail(text: str, max_chars: int, note: str) -> str:
@@ -33,12 +33,16 @@ def truncate_tool_output(
 ) -> dict[str, Any]:
     """Head+tail truncation for oversized tool outputs (<= ~10% of active ctx, capped at 3200 chars)."""
     max_chars = min(3200, max(900, int(max_context_tokens * MAX_TOOL_OUTPUT_FRAC * 3)))
+    # The assistant call already holds the command (often a multi-KB heredoc).
+    if "command" in result and "returncode" in result:
+        result = {k: v for k, v in result.items() if k not in ("command", "engine", "mem_cap", "network")
+                  and (k not in ("stdout", "stderr") or v)}
     serialized = json.dumps(result, ensure_ascii=False)
     if len(serialized) <= max_chars:
         return result
 
     saved_path: str | None = None
-    if env == "sandbox" and backend is not None:
+    if env == "sandbox" and backend is not None and not str(result.get("path", "")).startswith(".muse_tmp/"):
         rel = f".muse_tmp/tool_out_{uuid.uuid4().hex[:8]}.txt"
         try:
             backend.write_file(rel, serialized)
@@ -72,126 +76,34 @@ def truncate_tool_output(
     return out
 
 
-BASE_TOOL_SCHEMAS: list[dict[str, Any]] = [
-    {
-        "type": "function",
-        "function": {
-            "name": "list_dir",
-            "description": "List files and directories inside the workspace.",
-            "parameters": {
-                "type": "object",
-                "properties": {"path": {"type": "string", "description": "Relative directory path (default '.')."}},
-                "required": [],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "read_file",
-            "description": "Read a text file inside the workspace.",
-            "parameters": {
-                "type": "object",
-                "properties": {"path": {"type": "string", "description": "Relative file path."}},
-                "required": ["path"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "search_files",
-            "description": "Search text files in the workspace using a regex pattern.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "pattern": {"type": "string", "description": "Regex search pattern."},
-                    "path": {"type": "string", "description": "Optional relative subdirectory (default '.')."},
-                },
-                "required": ["pattern"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "write_file",
-            "description": "Create or overwrite a text file inside the workspace.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "Relative file path."},
-                    "content": {"type": "string", "description": "Full file contents."},
-                },
-                "required": ["path", "content"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "apply_patch",
-            "description": "Replace one unique snippet inside an existing workspace file.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "Relative file path."},
-                    "old_str": {"type": "string", "description": "Exact existing snippet (must match once)."},
-                    "new_str": {"type": "string", "description": "Replacement text."},
-                },
-                "required": ["path", "old_str", "new_str"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "run_command",
-            "description": "Execute a shell command in the workspace (python3, g++ -std=c++20, bash).",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "command": {"type": "string", "description": "Shell command line to run."},
-                    "timeout_s": {"type": "integer", "description": "Timeout in seconds (default 45, max 120)."},
-                },
-                "required": ["command"],
-            },
-        },
-    },
-]
+def schema(name, description, required="", optional=""):
+    props = {}
+    for key in (required + " " + optional).split():
+        props[key] = {"type": "integer" if key in ("context_lines", "timeout_s", "start_line") else "string"}
+    if "paths" in props:
+        props["paths"] = {"type": "array", "items": {"type": "string"}}
+    if "steps" in props:
+        props["steps"] = {"type": "array", "items": {"type": "object"}}
+    return {"type": "function", "function": {
+        "name": name, "description": description,
+        "parameters": {"type": "object", "properties": props, "required": required.split()}}}
 
-SANDBOX_EXTRA_SCHEMAS: list[dict[str, Any]] = [
-    {
-        "type": "function",
-        "function": {
-            "name": "export_file",
-            "description": "Publish a workspace file to /workspace/outputs/ so the user gets a Download card.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "Relative path of source file in /workspace."},
-                    "dest_name": {"type": "string", "description": "Optional filename in /workspace/outputs/."},
-                },
-                "required": ["path"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "create_zip",
-            "description": "Create a .zip archive in /workspace/outputs/ from 'outputs', 'all', or specific relative paths.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "scope": {"type": "string", "description": "'outputs' or 'all' (default 'outputs')."},
-                    "zip_name": {"type": "string", "description": "Archive name, e.g. 'resultater.zip'."},
-                    "paths": {"type": "array", "items": {"type": "string"}, "description": "Optional explicit relative file paths."},
-                },
-                "required": [],
-            },
-        },
-    },
+
+BASE_TOOL_SCHEMAS = [
+    schema("list_dir", "List directory", "", "path"),
+    schema("read_file", "Read text from line", "path", "start_line"),
+    schema("grep_files", "Regex with line numbers", "pattern", "path glob context_lines"),
+    schema("find_files", "Find by glob", "", "pattern path"),
+    schema("write_file", "Overwrite text and lint", "path content"),
+    schema("edit_file", "Replace unique match and lint", "path old_text new_text"),
+    schema("run_command", "Run bash", "command", "timeout_s"),
+]
+SANDBOX_EXTRA_SCHEMAS = [
+    schema("memory_search", "Search user notes", "query"),
+    schema("delegate_subtask", "Read-only file investigation", "goal files_or_focus"),
+    schema("update_plan", "List of {title,status:pending|in_progress|done}", "steps"),
+    # export_file remains callable for history. New turns write directly to outputs/.
+    schema("create_zip", "Zip outputs, all or paths", "", "scope zip_name paths"),
 ]
 
 # Backward-compat alias for callers inspecting schemas
@@ -200,7 +112,8 @@ TOOL_SCHEMAS = BASE_TOOL_SCHEMAS
 
 def get_tool_schemas(mode: str) -> list[dict[str, Any]]:
     if mode == "sandbox":
-        return BASE_TOOL_SCHEMAS + SANDBOX_EXTRA_SCHEMAS
+        # find_files covers directory discovery. Keep list_dir callable for old turns.
+        return [s for s in BASE_TOOL_SCHEMAS if s["function"]["name"] != "list_dir"] + SANDBOX_EXTRA_SCHEMAS
     if mode == "host":
         return BASE_TOOL_SCHEMAS
     return []
@@ -260,28 +173,106 @@ def build_approval_preview(backend: Any, name: str, args: dict[str, Any]) -> str
             return backend.preview_write(str(args.get("path", "")), str(args.get("content", "")))
         except Exception as e:
             return f"Preview error: {e}"
-    if name == "apply_patch":
+    if name in ("apply_patch", "edit_file"):
         try:
-            return backend.preview_patch(str(args.get("path", "")), str(args.get("old_str", "")), str(args.get("new_str", "")))
+            old_t = str(args.get("old_text", args.get("old_str", "")))
+            new_t = str(args.get("new_text", args.get("new_str", "")))
+            return backend.preview_patch(str(args.get("path", "")), old_t, new_t)
         except Exception as e:
             return f"Preview error: {e}"
     return json.dumps(args, indent=2, ensure_ascii=False)
+
+
+def _table_profile(text: str, tsv: bool) -> dict[str, Any]:
+    """Report quality signals from the bounded file buffer without echoing cell values."""
+    import csv
+    import io
+    try:
+        reader = csv.reader(io.StringIO(text), delimiter="\t" if tsv else ",", strict=True)
+        headers = [h.strip()[:48] for h in next(reader)[:16]]
+        cols = [dict() for _ in headers]
+        variations, spaces, missing = set(), set(), set()
+        count = 0
+        for row in reader:
+            count += 1
+            for i, raw in enumerate(row[:len(headers)]):
+                val = raw.strip()
+                if val != raw:
+                    spaces.add(headers[i])
+                if not val:
+                    missing.add(headers[i])
+                elif len(val) <= 120:
+                    key = val.casefold()
+                    if cols[i].get(key, val) != val:
+                        variations.add(headers[i])
+                    elif len(cols[i]) < 256:
+                        cols[i][key] = val
+            if count >= 2000:
+                break
+        return {"records_scanned": count, "case_variants": sorted(variations),
+                "surrounding_spaces": sorted(spaces), "blank_values": sorted(missing)}
+    except (csv.Error, StopIteration):
+        return {}
 
 
 def execute_tool(backend: Any, name: str, args: dict[str, Any], *, allow_network: bool = False) -> dict[str, Any]:
     if name == "list_dir":
         return backend.list_dir(str(args.get("path", ".")))
     if name == "read_file":
-        return backend.read_file(str(args["path"]))
+        result = backend.read_file(str(args["path"]))
+        text = result.get("content", "")
+        start = max(1, int(args.get("start_line") or 1))
+        if len(text) > 2400 or start > 1:
+            lines = text.splitlines(keepends=True)
+            # For tabular inputs show the schema and sample once. Explicit line
+            # requests still paginate exactly, even when records span lines.
+            if ("start_line" not in args and str(args["path"]).lower().endswith((".csv", ".tsv"))
+                    and len(lines) > 12):
+                result.update(content="".join(lines[:10])[:1500], sample_only=True,
+                              lines_in_buffer=len(lines),
+                              profile=_table_profile(text, str(args["path"]).lower().endswith(".tsv")),
+                              hint="Sample only. Process the full file with Python csv in run_command. "
+                                   "Check case and whitespace variants before grouping. Validate totals. "
+                                   "For exact text pages specify start_line=1.")
+                return result
+            page = []
+            size = 0
+            for line in lines[start - 1:]:
+                if page and size + len(line) > 2400:
+                    break
+                page.append(line)
+                size += len(line)
+            end = start - 1 + len(page)
+            result.update(content="".join(page), start_line=start, total_lines=len(lines))
+            if end < len(lines):
+                result["next_start_line"] = end + 1
+        return result
     if name == "search_files":
         return backend.search_files(str(args["pattern"]), str(args.get("path", ".")))
+    if name == "grep_files":
+        return backend.grep_files(
+            str(args["pattern"]),
+            str(args.get("path", ".")),
+            glob_pat=str(args.get("glob", "") or ""),
+            context_lines=int(args.get("context_lines", 1)) if args.get("context_lines") is not None else 1,
+        )
+    if name == "find_files":
+        return backend.find_files(str(args.get("pattern", "*") or "*"), str(args.get("path", ".")))
     if name == "write_file":
         return backend.write_file(str(args["path"]), str(args["content"]))
+    if name == "edit_file":
+        return backend.edit_file(str(args["path"]), str(args["old_text"]), str(args["new_text"]))
     if name == "apply_patch":
         return backend.apply_patch(str(args["path"]), str(args["old_str"]), str(args["new_str"]))
     if name == "run_command":
         timeout_s = int(args.get("timeout_s", 45)) if args.get("timeout_s") is not None else 45
         return backend.run_command(str(args["command"]), timeout_s=timeout_s, allow_network=allow_network)
+    if name == "update_plan":
+        import verifier as _vf
+        steps = _vf.validate_plan_steps(args.get("steps"))
+        md = _vf.format_plan_markdown(steps)
+        backend.write_file(_vf.PLAN_REL_PATH, md)
+        return {"status": "ok", "path": _vf.PLAN_REL_PATH, "steps": steps}
     if name == "export_file":
         return backend.export_file(str(args["path"]), str(args["dest_name"]) if args.get("dest_name") else None)
     if name == "create_zip":
@@ -302,61 +293,38 @@ def system_prompt_for_mode(
     sandbox_engine: str = "bubblewrap",
     capabilities: dict[str, Any] | None = None,
 ) -> str:
+    pinned = (capabilities or {}).get("pinned", "")
+    preferences = "\nUser preferences:\n" + pinned if pinned else ""
     math_note = "Format mathematical formulas with LaTeX delimiters ($...$ inline, $$...$$ display) so the UI renders typeset math."
     if mode == "chat":
         return (
             "You are Muse Glimmer 1.5, a helpful, concise technical assistant running locally on the user's laptop. "
-            f"Respond in the same language as the user. {math_note}"
+            f"Respond in the same language as the user. {math_note}{preferences}"
         )
     if mode == "sandbox":
-        net_note = "Network access is currently ENABLED inside the sandbox." if allow_network else "Network access is DISABLED inside the sandbox."
-        eng_label = "hardened ephemeral Docker container" if sandbox_engine == "docker" else "isolated, persistent per-chat Bubblewrap sandbox"
+        net_note = "Online." if allow_network else "Offline."
         upload_block = ""
         if uploads:
             lines = [f"- /workspace/{u['path']} ({u['size']} B)" for u in uploads[:40]]
             upload_block = "\nUploaded files in /workspace/uploads/:\n" + "\n".join(lines) + "\n"
 
         caps = capabilities or {}
-        py_list = ", ".join(caps.get("py_pkgs") or [
-            "numpy", "scipy", "h5py", "pandas", "openpyxl", "pypdf",
-            "pdfplumber", "python-docx", "python-pptx", "matplotlib", "pillow", "pyyaml", "tabulate",
-        ])
-        pdf_list = "; ".join(caps.get("pdf_tools") or ["matplotlib.backends.backend_pdf.PdfPages"])
-        cli_list = ", ".join(caps.get("cli_tools") or ["python3", "g++ (-std=c++20)"])
-        miss_pkgs = ", ".join(caps.get("missing_pkgs") or [])
-        miss_bins = ", ".join(caps.get("missing_bins") or [])
-        latex_tip = (
-            "For LaTeX PDFs, run directly: `pdflatex -interaction=nonstopmode -output-directory=/workspace/outputs doc.tex` (do NOT waste turns probing with which/ls/kpsewhich — TeX Live is ready!)."
-            if caps.get("latex_ok")
-            else "No LaTeX compiler is installed in this sandbox — generate PDFs via matplotlib PdfPages (or .docx with python-docx)."
-        )
-        missing_line = ""
-        if miss_pkgs or miss_bins:
-            parts = []
-            if miss_pkgs:
-                parts.append(f"Python: {miss_pkgs}")
-            if miss_bins:
-                parts.append(f"CLI: {miss_bins}")
-            missing_line = f"NOT installed (do NOT try to import or search for these): {' | '.join(parts)}.\n"
-
+        latex = "pdflatex" if caps.get("latex_ok") else "PdfPages"
+        index = caps.get("skill_index", "")
         return (
-            f"You are Muse Glimmer 1.5 running locally inside {'a ' if eng_label.startswith('h') else 'an '}{eng_label}.\n"
-            "Working directory: /workspace (completely isolated from host PC). "
-            "Directories: /workspace/uploads/ (user files), /workspace/outputs/ (deliverables for Download cards).\n"
-            "VERIFIED ENVIRONMENT (use directly in one shot — skip unnecessary discovery commands):\n"
-            f"- CLI/compilers: {cli_list}\n"
-            f"- PDF generation: {pdf_list}\n"
-            f"- {latex_tip}\n"
-            f"- Python 3.12 packages: {py_list} (scipy.io.loadmat/savemat for .mat v5-v7; h5py for .mat v7.3; matplotlib backend is Agg).\n"
-            f"{missing_line}"
-            f"{net_note}{upload_block}\n"
-            f"{math_note}\n"
-            "Write deliverables to /workspace/outputs/ (or call export_file / create_zip) for 1-click Download cards. "
-            "Give a brief 1-line status update before larger work blocks."
+            f"{sandbox_engine.capitalize()} sandbox. {net_note}\n"
+            "/workspace: inputs uploads/, respect requested paths. "
+            "Downloads in outputs/. Delegate large logs. "
+            "Build and test all deliverables. Script file processing instead of rereading chunks. "
+
+            "Reply in the user's language.\n"
+            f"Python3, scipy, matplotlib, openpyxl, pytest, {latex}.\n{upload_block}"
+            + ("Skills: /opt/skills/<name>/SKILL.md\n" + index if index else "")
+            + preferences
         )
     return (
         "You are Muse Glimmer 1.5 running locally with explicit opt-in access to the user's host PC directory:\n"
         f"{workdir}\n"
         "Use relative paths inside that directory. All writes and shell commands require explicit user approval before running. "
-        f"{math_note} Write a brief 1-line status update before larger work blocks and keep changes minimal."
+        f"{math_note} Write a brief 1-line status update before larger work blocks and keep changes minimal.{preferences}"
     )
