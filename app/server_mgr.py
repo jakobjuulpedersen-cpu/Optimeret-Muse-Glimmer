@@ -418,7 +418,7 @@ def _get_windows_telemetry() -> dict[str, Any]:
 
 def get_telemetry() -> dict[str, Any]:
     """Cross-platform RAM/GPU telemetry (precise /proc+/sys on Linux; psutil+nvidia-smi fallback on Windows)."""
-    if is_windows():
+    if not is_linux():
         return _get_windows_telemetry()
 
     out: dict[str, Any] = {
@@ -604,9 +604,8 @@ def build_llama_cmd(profile: str, llama_port: int, ctx: int, runtime: dict[str, 
     # intent_spec calls do not force full 15-55s re-prefills of the active chat.
     # Above 16K ctx keep --cache-ram 0 to preserve unified-RAM headroom.
     use_ram_cache = int(ctx) <= 16384
-    is_foreign_win = os.name != "nt" and "\\" in str(rt.get("server_bin", ""))
     kv_dir = kv_cache_dir()
-    use_slot_save = use_ram_cache and not is_foreign_win and kv_dir.is_dir()
+    use_slot_save = int(ctx) <= 32768 and kv_dir.is_dir()
     cmd = [
         str(rt["server_bin"]),
         "-m", str(rt["target_model"]),
@@ -670,7 +669,7 @@ def spawn_detached(
     if is_windows():
         flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
         kwargs["creationflags"] = flags
-    elif oom_score_adj is not None:
+    elif is_linux() and oom_score_adj is not None:
         adj_str = str(int(oom_score_adj))
 
         def _preexec() -> None:
@@ -739,6 +738,7 @@ def start_llama_server(
                     "ctx": ctx,
                     "llama_port": llama_port,
                     "llama_pid": proc.pid,
+                    "slot_snapshots": "--slot-save-path" in cmd,
                     "backend": rt.get("backend", "vulkan"),
                     "is_custom_rdna3_soa": bool(rt.get("is_custom_rdna3_soa")),
                     "paused": False,

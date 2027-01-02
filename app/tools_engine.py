@@ -11,8 +11,8 @@ from typing import Any
 # full output is preserved in /workspace/.muse_tmp/ in Sandbox mode.
 MAX_TOOL_OUTPUT_FRAC = 0.10
 
-READ_ONLY_TOOLS = {"list_dir", "read_file", "search_files", "grep_files", "find_files"}
-MUTATING_TOOLS = {"write_file", "edit_file", "apply_patch", "run_command", "export_file", "create_zip", "update_plan"}
+READ_ONLY_TOOLS = {"check_equation", "read_files", "inspect_project", "describe_skill", "list_dir", "read_file", "search_files", "grep_files", "find_files"}
+MUTATING_TOOLS = {"run_skill", "edit_files", "write_file", "edit_file", "apply_patch", "run_command", "export_file", "create_zip", "update_plan"}
 
 
 def _head_tail(text: str, max_chars: int, note: str) -> str:

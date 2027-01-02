@@ -15,12 +15,12 @@ _MAX_FILES = 3
 
 def model_signature(runtime: dict[str, Any], profile: str, ctx: int) -> str:
     parts = [profile, str(ctx), time.strftime("%Y-%m-%d")]
-    for key in ("target_model", "draft_model"):
+    for key in ("target_model", "draft_model", "server_bin"):
         p = str(runtime.get(key) or "")
         parts.append(p)
         try:
             st = os.stat(p)
-            parts.append(f"{st.st_size}:{int(st.st_mtime)}")
+            parts.append(f"{st.st_size}:{st.st_mtime_ns}")
         except OSError:
             parts.append("missing")
     return "|".join(parts)
@@ -62,7 +62,7 @@ def _post_json(port: int, path: str, body: dict[str, Any], timeout_s: float) -> 
 def _prune(kv_dir: pathlib.Path, keep: str) -> None:
     files = sorted(
         (p for p in kv_dir.glob("pfx_*.kv") if p.is_file() and not p.is_symlink()),
-        key=lambda p: p.stat().st_mtime,
+        key=lambda p: (p.name == keep, p.stat().st_mtime_ns),
         reverse=True,
     )
     for p in files[_MAX_FILES:]:
@@ -96,10 +96,7 @@ def ensure_restored(
                 os.utime(target, None)
                 return "restored"
         except Exception:
-            try:
-                target.unlink()
-            except OSError:
-                pass
+            # Busy slots and transient timeouts do not invalidate a good snapshot.
             return "skipped"
     try:
         _post_json(

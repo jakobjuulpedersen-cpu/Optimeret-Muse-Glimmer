@@ -99,7 +99,13 @@
           </label>
 </div>
         <div id="sandboxControls" class="env-controls">
-          <span class="env-badge safe">Isoleret sandkasse</span>
+          <label>Kontrol
+            <select id="qualitySelect" title="Grundig kontrollerer dokumenter. Ekspert tilføjer en separat modelgennemgang.">
+              <option value="fast">Hurtig</option>
+              <option value="thorough">Grundig</option>
+              <option value="expert">Ekspert</option>
+            </select>
+          </label>
           <label class="toggle">
             <input type="checkbox" id="autoRunToggle" checked />
             <span>Auto-kør</span>
@@ -144,6 +150,22 @@
         <span>Sandkasse-filer udløb og blev ryddet automatisk.</span>
       </div>
 
+      <details id="workPanel" hidden>
+        <summary><span id="workCaption"></span></summary>
+        <div id="workEvidence"></div>
+        <form id="steerForm" hidden>
+          <input id="steerText" aria-label="Supplerende instruktion" maxlength="2000" placeholder="Tilføj en instruktion til næste trin" required />
+          <button class="pill-btn">Tilføj</button>
+        </form>
+        <div id="lessonForm" hidden>
+          <p>Gem i Hukommelse og brug automatisk i 90 dage?</p>
+          <p id="lessonText"></p>
+          <button class="pill-btn" data-choice="yes">Gem</button>
+          <button class="pill-btn" data-choice="no">Afvis</button>
+        </div>
+        <button id="continueWork" class="pill-btn" hidden>Forbered fortsættelse</button>
+        <button id="zipResults" class="pill-btn" hidden>Hent alle resultater som ZIP</button>
+      </details>
       <!-- Messages -->
       <section id="messagesWrap" class="messages-wrap">
         <div id="messages" class="messages">

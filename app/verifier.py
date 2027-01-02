@@ -137,11 +137,11 @@ def requested_formats(prompt: str) -> set[str]:
             continue
         if re.search(r"\b(uden|ikke|ingen|no|without|instead of)\b", part):
             continue
-        for match in re.finditer(r"\bpdf\b|\.m\b|matlab[- ]?script", part):
+        for match in re.finditer(r"\b(?:pdf|xlsx|docx|pptx|zip)\b|\.m\b|matlab[- ]?script", part):
             left = part[:match.start()]
             if re.search(r"\b(fra|from|indlæs|uploadet|vedhæftede?|attached|input)\b[^,]{0,40}$", left):
                 continue
-            result.add(".pdf" if match[0] == "pdf" else ".m")
+            result.add(".m" if match[0].startswith(("matlab", ".")) else "." + match[0])
     return result
 
 
@@ -190,13 +190,15 @@ def verify_workspace_changes(
 
     # (a) py_compile + ruff hard runtime/syntax checks
     import py_compile
+    docker = getattr(sandbox, "engine", "") == "docker"
     ruff_exe = None
-    if sandbox_venv_dir is not None:
-        cand = sandbox_venv_dir / "bin" / "ruff"
-        if cand.exists():
-            ruff_exe = str(cand)
-    if ruff_exe is None:
-        ruff_exe = shutil.which("ruff")
+    if not docker:
+        if sandbox_venv_dir is not None:
+            cand = sandbox_venv_dir / "bin" / "ruff"
+            if cand.exists():
+                ruff_exe = str(cand)
+        if ruff_exe is None:
+            ruff_exe = shutil.which("ruff")
 
     for fp in py_targets:
         rel = fp.relative_to(ws).as_posix()
@@ -219,6 +221,16 @@ def verify_workspace_changes(
                     failures.extend(lines[:8])
             except Exception:
                 pass
+
+    # The Windows host need not have Ruff. Use the installed Docker toolchain.
+    if py_targets and docker and not failures:
+        paths = " ".join(shlex.quote("./" + fp.relative_to(ws).as_posix()) for fp in py_targets)
+        result = sandbox.run_command(
+            f"ruff check --no-cache --output-format concise --select E9,F63,F7,F82 -- {paths}",
+            timeout_s=15, allow_network=False,
+        )
+        if result["returncode"]:
+            failures.append("Ruff: " + (result["stdout"] or result["stderr"])[-900:])
 
     # (b) Output deliverable integrity
     for fp in out_targets:

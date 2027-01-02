@@ -71,6 +71,13 @@ På Linux bruges **`bubblewrap` (`bwrap`)** + isoleret `app/sandbox_venv` + `sys
 | `Muse_Glimmer doctor` | Komplet selvtjek af OS, RAM, Vulkan/CUDA, modeller, Docker/`bwrap` og `.wslconfig` |
 | `Muse_Glimmer stop` | Lukker web-app og `llama-server` rent ned |
 
+### Fase 11 i v1.3.0
+
+- **Sandkasse → Indstillinger → Kontrol** starter på Hurtig. Grundig genåbner dokumenter og kontrollerer bl.a. genkendelige CSV/JSON-opsummeringer. Ekspert er et tilvalg, hvor samme lokale model gennemgår svar og kontrolresultater i et separat kald.
+- Arbejdspanelet viser værktøjskald, fremdrift, kontrolresultater og DFlash-statistik. Du kan tilføje en instruktion undervejs, forberede en fortsættelse efter en afbrydelse og godkende erfaringer til automatisk brug i 90 dage.
+- Værktøjer til projekter, logdiagnose, enheder og frekvensanalyse aktiveres efter opgaven. En flerfilsrettelse rulles tilbage ved skrive- eller lintfejl. SISO-rapporter sammenligner beregninger i sandkassen. Appen starter ikke MATLAB på værten.
+- Op til tre snapshots af promptens fælles begyndelse gemmes lokalt ved højst 32K kontekst. RAM-cachen er 512 MiB til og med 16K og 0 MiB derover. Windows bruger Docker med 768 MiB. Linux bruger bwrap med systemd-grænser på 1024/1536 MiB og 256 MiB swap, når brugerens systemd understøtter det.
+
 ### Hukommelsesoptimering & Pause/Dvale (v1.2.0)
 - Installerne kører automatisk `tools/requant_dflash_conv_q8.py` (F16 → Q8_0 på DFlash-2 `conv_proj` + `selector_hidden`, SHA-256-verificeret, 0 % tab på target-kvalitet) og starter med `-b 512`, `--ctx-checkpoints 1` (100 % prefix-cache, maks ~325 MiB Host-RAM mod op til 3,69 GiB) og `-otd selector_*=CPU` — samlet **`-834 MiB` GPU/GTT** (`32K` bruger mindre end den gamle `16K`-baseline).
 - **Automatisk dvale (`--sleep-idle-seconds 300`)** frigør `~9,7 GiB` GPU/GTT (`+8,6 GiB` fri RAM) efter 5 min inaktivitet og vækkes kun ved ny besked eller klik på **Væk model** (`GET /props` `is_sleeping`-guard). Knappen **Pause / Frigør RAM** stopper modellen øjeblikkeligt og bevarer chats og sandkasse.

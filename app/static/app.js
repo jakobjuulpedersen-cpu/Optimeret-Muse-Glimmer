@@ -284,8 +284,76 @@
   });
 
   // ===== Live Turn State & Stopwatch (Fase 6 Del 2) =====
+  let latestWork = {};
+  function renderWork(w = {}) {
+    latestWork = w;
+    const panel = $("workPanel");
+    panel.hidden = !w.state;
+    const labels = {running:"Arbejder", turn_done:"Afsluttet", turn_error:"Fejl", turn_aborted:"Stoppet", interrupted:"Afbrudt ved nedlukning"};
+    $("workCaption").textContent = [labels[w.state], w.round && "Trin " + w.round, w.tools && w.tools + " værktøjskald",
+        w.elapsed && fmtSec(w.elapsed), w.verified && "Kontrol bestået"].filter(Boolean).join(" · ");
+    const body = $("workEvidence");
+    body.replaceChildren();
+    function line(text, cls) {
+      const row = document.createElement("div");
+      row.textContent = text;
+      if (cls) row.className = cls;
+      body.append(row);
+    }
+    const marks = {done:"✓",in_progress:"●",failed:"×",pending:"○",skipped:"–"};
+    for (const step of w.plan || []) line((marks[step.status] || "○") + " " + step.title);
+    for (const ext of w.formats || []) {
+      const found = (w.checked || []).some(path => path.toLowerCase().endsWith(ext));
+      line((found && w.verified ? "✓ Kontrolleret " : "○ Ønsket ") + ext);
+    }
+    for (const text of [...(w.checks || []), ...(w.checked || [])]) line(text);
+    for (const text of w.failures || []) line(text,"workError");
+    if (w.equation) line(w.equation.ok ? "Enheder og tal stemmer i seneste ligning" :
+      (w.equation.same_units ? "Seneste ligning har afvigelse " + w.equation.residual : "Seneste ligning har forskellige enheder"), w.equation.ok ? "" : "workError");
+    if (w.review) line("Ekstra gennemgang · " + (w.review.limitations || (w.review.issues?.length ? "Se bemærkninger ovenfor" : "Ingen yderligere bemærkninger")));
+    if (w.error) line(w.error,"workError");
+    if (w.state==="interrupted") line("Arbejdet blev afbrudt. Gennemgå filerne, og send ‘fortsæt’ for at arbejde videre.");
+    const metrics = [w.tool_seconds && fmtSec(w.tool_seconds) + " i værktøjer", w.tok_s && w.tok_s + " tok/s", w.draft > 0 && w.accepted != null && Math.round(w.accepted*100/w.draft) + " % kladdeaccept",
+      w.cache != null && w.cache + " cachede tokens", $("statGpu").textContent, $("statRam").textContent];
+    line(metrics.filter(Boolean).join(" · "), "workMetrics");
+    if (w.prefix==="skipped") line("Prefix kunne ikke genbruges. Se serverloggen.","workError");
+    if (w.draftWarning) line("Ingen registrerede DFlash-udkast i to længere svar.","workError");
+    $("steerForm").hidden = w.state!=="running";
+    $("continueWork").hidden = !["turn_error","turn_aborted","interrupted"].includes(w.state);
+    $("lessonForm").hidden = !w.suggestion || w.state!=="turn_done";
+    $("lessonText").textContent = w.suggestion || "";
+    $("zipResults").hidden = !w.outputs?.length;
+    if (["turn_error","interrupted"].includes(w.state)) panel.open = true;
+  }
+  $("steerForm").onsubmit = async ev => {
+    ev.preventDefault();
+    try {
+      await api("/api/chats/"+state.activeChatId+"/steer", {method:"POST",body:JSON.stringify({turn_id:state.activeTurnId,text:$("steerText").value})});
+      $("steerText").value = "";
+      toast("Tilføjet til næste trin");
+    } catch { toast("Kunne ikke tilføje beskeden. Send den som opfølgning."); }
+  };
+  $("lessonForm").onclick = async ev => {
+    const choice = ev.target.dataset.choice;
+    if (!choice) return;
+    try {
+      await api("/api/chats/"+state.activeChatId+"/lesson", {method:"POST",body:JSON.stringify({turn_id:latestWork.turn_id,approve:choice==="yes"})});
+      $("lessonForm").hidden = true;
+      delete latestWork.suggestion;
+      toast(choice==="yes"?"Erfaring gemt i Hukommelse":"Forslag afvist");
+    } catch(e) { toast(e.message); }
+  };
+  $("continueWork").onclick = () => {
+    const input = $("promptInput");
+    if (!input.value.trim()) input.value = "Fortsæt fra sidste trin. Kontrollér filerne og de resterende krav før aflevering.";
+    input.focus();
+    input.dispatchEvent(new Event("input"));
+  };
+  $("zipResults").onclick = () => { window.location.href = "/api/chats/"+state.activeChatId+"/sandbox/download-zip?scope=outputs"; };
+
   function startTurnUI(turnId = null) {
     state.streaming = true;
+    renderWork();
     $("roundCount").textContent = "";
     $("newChatBtn").disabled = true;
     state.activeTurnId = turnId;
@@ -564,7 +632,13 @@
       state.lastFileContent = d.content || "";
       $("viewerPath").textContent = d.path + (d.truncated ? " (afkortet)" : "");
       const host = $("fileViewerHost");
-      if (d.is_image) {
+      if (d.ext===".pdf") {
+        const frame=document.createElement("iframe");
+        frame.title="PDF-visning";
+        frame.src="/api/chats/"+encodeURIComponent(cid)+"/sandbox/file?path="+encodeURIComponent(d.path)+"&raw=1";
+        host.replaceChildren(frame);
+        $("copyFileBtn").disabled=true;
+      } else if (d.is_image) {
         const rawUrl = `/api/chats/${encodeURIComponent(cid)}/sandbox/file?path=${encodeURIComponent(d.path)}&raw=1&t=${Date.now()}`;
         host.innerHTML = `<div class="preview-img-wrap"><img src="${rawUrl}" alt="${escHtml(d.name || d.path)}" /></div>`;
         $("copyFileBtn").disabled = true;
@@ -693,6 +767,7 @@
       body: JSON.stringify({ title: "Ny chat", mode, workdir: state.defaultWorkdir, reasoning_effort: $("effortSelect").value, max_context_tokens: state.physicalCtx }),
     });
     state.activeChatId = chat.id;
+    renderWork();
     state.activeChat = { ...chat, messages: [], compactions: [] };
     clearViewer();
     await loadChats();
@@ -716,6 +791,7 @@
     $("effortSelect").value = chat.reasoning_effort || "low";
     $("workdirInput").value = chat.workdir || state.defaultWorkdir;
     if (chat.context_usage) updateContextIndicator(chat.context_usage);
+    renderWork(chat.work);
     if (chat.active_turn && !state.streaming) followTurn(id, chat.active_turn);
     if (!chat.active_turn && chat.last_turn?.event === "turn_error")
       showFailure($("messages"), chat.last_turn.error);
@@ -735,6 +811,7 @@
           return;
         }
         $("roundCount").textContent = turn.round ? "Trin " + turn.round : "";
+        renderWork(turn.work);
         setLivePhase(turn.phase, turn.detail, turn.phase_elapsed_s);
         await new Promise(resolve => setTimeout(resolve, 2000));
       }
@@ -979,6 +1056,7 @@
           chat_id: chatId,
           message: text,
           background,
+          quality: $("qualitySelect").value,
           mode,
           reasoning_effort: $("effortSelect").value,
           workdir: $("workdirInput").value || state.defaultWorkdir,
@@ -1008,7 +1086,12 @@
           try { ev = JSON.parse(dataRaw); } catch (_) { continue; }
           if (ev.turn_id && !state.activeTurnId) state.activeTurnId = ev.turn_id;
 
-          if (evName === "meta") {
+          if (evName === "work") {
+            renderWork(ev);
+          } else if (evName === "steering") {
+            const note=document.createElement("div");
+            note.className="msg-user"; note.textContent=ev.text; timelineEl.append(note);
+          } else if (evName === "meta") {
             $("chatTitleInput").value = ev.title || $("chatTitleInput").value;
             loadChats();
           } else if (evName === "round") {
@@ -1168,6 +1251,12 @@
             toast(`Fejl: ${ev.error}`, 6000);
           } else if (evName === "turn_done" || evName === "turn_aborted" || evName === "turn_error") {
             sawTerminal = true;
+            if (mode==="sandbox" && ev.work) renderWork(ev.work);
+            if (evName==="turn_done") {
+              toast("Opgaven er afsluttet");
+              if (document.hidden && window.Notification?.permission==="granted")
+                new Notification("Muse Glimmer", {body:"Opgaven er afsluttet"});
+            }
             if (evName === "turn_aborted") toast("Stoppet");
             if (evName === "turn_error") showFailure(timelineEl, ev.error);
             endTurnUI();
@@ -1229,6 +1318,7 @@
       if (!$("workdirInput").value) $("workdirInput").value = state.defaultWorkdir;
       $("profileSelect").value = state.profile;
       if ($("ctxPopover").classList.contains("hidden")) renderSnapSlider(state.physicalCtx);
+      $("qualitySelect").disabled = s.auto_verify_enabled === false;
       $("autoRunToggle").checked = !!s.sandbox_auto_run;
       $("backgroundToggle").disabled = !!s.sandbox_allow_network || !s.sandbox_auto_run;
       if ($("backgroundToggle").disabled) $("backgroundToggle").checked = false;

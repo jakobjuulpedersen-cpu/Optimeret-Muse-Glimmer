@@ -80,6 +80,10 @@ class ChatDB:
             CREATE INDEX IF NOT EXISTS idx_chats_updated ON chats(updated_at DESC);
             CREATE INDEX IF NOT EXISTS idx_compactions_chat ON compactions(chat_id, id DESC);
 
+            CREATE TABLE IF NOT EXISTS work_state (
+                chat_id TEXT PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE,
+                payload TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -202,14 +206,22 @@ class ChatDB:
             return chat
 
     def last_request(self, chat_id: str) -> str:
+        # Keep follow-up instructions together with the task they modified.
+        parts = []
         with self._lock:
             for row in self._conn.execute(
                 "SELECT content, meta_json FROM messages WHERE chat_id=? AND role='user' ORDER BY id DESC",
                 (chat_id,),
             ):
-                if not json.loads(row["meta_json"] or "{}").get("auto_verify") and not is_continuation(row["content"]):
-                    return row["content"]
-        return ""
+                meta = json.loads(row["meta_json"] or "{}")
+                if meta.get("auto_verify"):
+                    continue
+                if meta.get("steering"):
+                    parts.append(row["content"])
+                elif not is_continuation(row["content"]):
+                    parts.append(row["content"])
+                    break
+        return "\n".join(reversed(parts))
 
     @staticmethod
     def _row_to_msg(row: sqlite3.Row) -> dict[str, Any]:
@@ -388,6 +400,17 @@ class ChatDB:
                 (key, value),
             )
             self._conn.commit()
+
+    def save_work(self, cid, progress):
+        with self._lock:
+            self._conn.execute("INSERT OR REPLACE INTO work_state SELECT id, ? FROM chats WHERE id=?",
+                               (json.dumps(progress, ensure_ascii=False), cid))
+            self._conn.commit()
+
+    def work(self, cid):
+        with self._lock:
+            row = self._conn.execute("SELECT payload FROM work_state WHERE chat_id=?", (cid,)).fetchone()
+            return json.loads(row[0]) if row else {}
 
     def close(self) -> None:
         with self._lock:

@@ -62,6 +62,10 @@ def is_windows() -> bool:
     return platform.system().lower().startswith("win")
 
 
+def is_linux() -> bool:
+    return platform.system() == "Linux"
+
+
 def _discover_sandbox_py_dir() -> pathlib.Path | None:
     """Dynamically discovers the base Python 3.12 runtime referenced by app/sandbox_venv/pyvenv.cfg."""
     cfg = SANDBOX_VENV_DIR / "pyvenv.cfg"
@@ -522,7 +526,7 @@ def _preview_patch(root: pathlib.Path, rel_path: str, old_str: str, new_str: str
 
 
 def _probe_systemd_memcap() -> bool:
-    if is_windows() or not shutil.which("systemd-run"):
+    if not is_linux() or not shutil.which("systemd-run"):
         return False
     try:
         r = subprocess.run(
@@ -579,7 +583,7 @@ def docker_image_exists(image: str = DOCKER_SANDBOX_IMAGE) -> bool:
 def detect_sandbox_engine() -> str:
     if is_windows():
         return "docker" if shutil.which("docker") else "unavailable"
-    return "bubblewrap" if shutil.which("bwrap") else "unavailable"
+    return "bubblewrap" if is_linux() and shutil.which("bwrap") else "unavailable"
 
 
 def _file_info(fp: pathlib.Path, root_real: pathlib.Path) -> dict[str, Any]:
@@ -1108,7 +1112,7 @@ class ChatSandbox:
             return self._run_docker(command, timeout_s, allow_network=allow_network)
 
         # Linux -> Bubblewrap airlock (fail-closed, NEVER fall back to Host PC)
-        if self.engine != "bubblewrap":
+        if not is_linux() or self.engine != "bubblewrap":
             raise RuntimeError("bubblewrap (bwrap) is not available — refusing to execute on host PC")
 
         bwrap_cmd = [
@@ -1272,6 +1276,9 @@ class SandboxManager:
             self._cap_cache = caps
             return caps
 
+        if not is_linux():
+            return {"engine": "unavailable", "py_pkgs": [], "cli_tools": []}
+
         # Linux bwrap: check exact host read-only binaries & TeX Live fmt availability
         tex_fmts = pathlib.Path("/var/lib/texmf/web2c/pdftex/pdflatex.fmt").exists() and pathlib.Path("/etc/texlive/web2c/texmf.cnf").exists()
         check_bins = {
@@ -1334,6 +1341,8 @@ class SandboxManager:
     def mem_cap_label(self) -> str:
         if is_windows() or self.engine == "docker":
             return f"docker {MAX_CMD_DOCKER_MEM} (no swap, ro-root)"
+        if not is_linux():
+            return "unavailable"
         return f"systemd {MAX_CMD_PHYS_HIGH}/{MAX_CMD_PHYS_MEM} + swap {MAX_CMD_PHYS_SWAP} + RLIMIT_AS 3G" if self.use_systemd_memcap else "RLIMIT_AS 3G (fallback)"
 
     def get(self, chat_id: str) -> ChatSandbox:

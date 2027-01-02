@@ -169,7 +169,7 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
     tel = _sm.get_telemetry()
     mem_avail = tel.get("mem_avail_mib")
     mem_tot = tel.get("mem_total_mib")
-    if mem_tot is None and not _sm.is_windows():
+    if mem_tot is None and _sm.is_linux():
         try:
             for line in pathlib.Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
                 if line.startswith("MemTotal:"):
@@ -228,11 +228,11 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
         print(f".wslconfig   : {'OK' if wsl_cfg.exists() else 'ikke fundet (anbefalet på 16 GB RAM: memory=1024MB)'}")
         if not d_ok:
             print(f"  [!] {_sb.DOCKER_NOT_RUNNING_MSG}")
-    else:
+    elif _sm.is_linux():
         bwrap_ok = shutil.which("bwrap") is not None
         venv_ok = _sb.SANDBOX_VENV_DIR.exists()
         sd_ok = _sb._probe_systemd_memcap()
-        print(f"Sandkasse    : bwrap={'OK' if bwrap_ok else 'MANGLER'} | sandbox_venv={'OK' if venv_ok else 'MANGLER'} | systemd 768M={'OK' if sd_ok else 'fallback'}")
+        print(f"Sandkasse    : bwrap={'OK' if bwrap_ok else 'MANGLER'} | sandbox_venv={'OK' if venv_ok else 'MANGLER'} | systemd {_sb.MAX_CMD_PHYS_HIGH}/{_sb.MAX_CMD_PHYS_MEM} + swap {_sb.MAX_CMD_PHYS_SWAP}={'OK' if sd_ok else 'fallback'}")
         if not bwrap_ok:
             print("  [!] bubblewrap (bwrap) mangler — Sandkasse-mode fejler lukket.")
     return 0
